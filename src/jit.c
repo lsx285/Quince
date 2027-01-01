@@ -72,6 +72,7 @@ static u32 flags_used(u64 at, u32 depth, bool direct)
         }
         if ((i & 0xFC000000) == 0x94000000) return direct ? need | callee_flags(at + offset26(i)) : need;
         if ((i & 0xFFFFF3E0) == 0xD65F03C0 || (i & 0xFFFFF800) == 0xD65F0800) return direct ? 15 : need;
+        if ((i & 0xFFFFFC1F) == 0xD65F0000) return 15;
         if ((i & 0xFE000000) == 0xD6000000 || (i & 0xFF000000) == 0xD4000000) return need;
         if ((i & 0x1FE00000) == 0x1A800000 || (i & 0xFF200C00) == 0x1E200C00) need |= cond;
         if ((i & 0x1FE00000) == 0x1A400000 || (i & 0xFF200C00) == 0x1E200400) return need | cond;
