@@ -17,7 +17,7 @@ typedef struct {
 static Block *B;
 static u64 pc;
 static u32 zero_d, zero_s, ntails, used;
-static u64 used_at;
+static u64 used_at, last;
 static bool crossed;
 static Tail tails[EXITS];
 static bool open;
@@ -341,7 +341,7 @@ static u32 wide_moves(u32 i, u64 *value)
     u32 rd = i & 31, n = 1, w = i >> 31, op = i >> 29 & 3, sh = (i >> 21 & 3) * 16;
     u64 v = (u64)(i >> 5 & 0xFFFF) << sh;
     if (op == 0) v = ~v;
-    for (u64 at = pc + 4; at < B->hi && n < 4 && !label(at); at += 4, n++) {
+    for (u64 at = pc + 4; at < last && n < 4 && !label(at); at += 4, n++) {
         u32 k = code_at(at);
         if ((k & 0x7F80001F) != (0x72800000 | rd) || k >> 31 != w || (!w && k >> 22 & 1)) break;
         sh = (k >> 21 & 3) * 16;
@@ -359,7 +359,7 @@ static bool dp_imm(u32 i)
     case 0: case 1: {
         i64 v = sext((i >> 5 & 0x7FFFF) << 2 | (i >> 29 & 3), 21);
         u64 at = w ? (pc & ~0xFFFull) + (u64)(v * 4096) : pc + (u64)v;
-        u32 k = pc + 4 < B->hi && !label(pc + 4) ? code_at(pc + 4) : 0;
+        u32 k = pc + 4 < last && !label(pc + 4) ? code_at(pc + 4) : 0;
         if (w && (k & 0xFFC00000) == 0x91000000 && (k & 31) == rd && (k >> 5 & 31) == rd && rd != 31) at += k >> 10 & 0xFFF, pc += 4;
         u32 t = dst(rd);
         imm(t, at);
@@ -1769,7 +1769,7 @@ static bool translate(u32 i)
 
 static u32 scan(void)
 {
-    u64 last = B->pc, at = B->pc;
+    u64 far_at = B->pc, at = B->pc;
     u32 n = 0;
     memset(labels, 0, sizeof labels);
     memset(at_label, 0, sizeof at_label);
@@ -1784,9 +1784,9 @@ static u32 scan(void)
         else if ((i & 0xFFE0001F) == 0xD4200000 || !(i >> 16)) end = true;
         if (to - B->pc < UNIT * 4) {
             labels[(to - B->pc) / 4] |= to <= at ? 2 : 1;
-            if (to > last) last = to;
+            if (to > far_at) far_at = to;
         }
-        if (end && last <= at) {
+        if (end && far_at <= at) {
             n++;
             break;
         }
@@ -1839,9 +1839,9 @@ void jit_translate(Block *b, u8 *at)
     ntails = 0;
     used_at = 0;
     b->n = scan();
-    u64 end = b->pc + b->n * 4;
+    last = b->pc + b->n * 4;
     fl = F_SAVED;
-    for (pc = b->pc; pc < end; pc += 4) {
+    for (pc = b->pc; pc < last; pc += 4) {
         u32 k = (u32)((pc - b->pc) / 4), first = k, steps = ntails;
         u64 start = pc;
         open = true;
