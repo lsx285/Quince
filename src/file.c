@@ -205,7 +205,7 @@ i32 stat_handle(HANDLE h, Stat *s)
         NtClose(own);
     }
     if (st < 0) return nt_errno(st);
-    *s = (Stat){.dev = 0x2000000, .ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
+    *s = (Stat){.dev = 0x2000000, .ino = vfs_inode((u64)i.id), .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
     if (i.lx & 1) s->uid = i.uid;
     if (i.lx & 2) s->gid = i.gid;
     if (i.lx & 8) s->flags = i.major;
@@ -474,7 +474,7 @@ static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
         if (n + rec > limit) break;
         u8 *d = (u8 *)buf + n;
         u32 attrs = rd32(e + 56), tag = rd32(e + 64);
-        u64 ino = rd64(e + 72);
+        u64 ino = vfs_inode(rd64(e + 72));
         memset(d, 0, rec);
         skip_entry(f);
         memcpy(d, &ino, 8);
@@ -1032,6 +1032,22 @@ static Ret access_path(i32 dir, const char *path, u32 want)
     return want & 1 && !(s.mode & 0111) ? fail(EACCES) : ok(0);
 }
 
+static Ret access_list(const u8 *list, u64 size, i32 *result)
+{
+    const struct {
+        u32 name;
+        i32 want, pad[2];
+    } *item = (const void *)list;
+    u32 count = size < sizeof *item ? 0 : item->name / sizeof *item, name = 0;
+    if (!count || item->name > size) return fail(EINVAL);
+    for (u32 i = 0; i < count; i++) {
+        if (item[i].name) name = item[i].name;
+        if (name >= size) return fail(EINVAL);
+        result[i] = access_path(AT_FDCWD, (const char *)list + name, (u32)item[i].want).err;
+    }
+    return ok(0);
+}
+
 static Ret read_link(i32 dir, const char *path, char *buf, u64 size)
 {
     char real[1024], full[1040];
@@ -1113,6 +1129,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     }
     case 33: return access_path(AT_FDCWD, p0, (u32)a[1]);
     case 466: return access_path(fd, p1, (u32)a[2]);
+    case 284: return access_list((const u8 *)a[0], a[1], (i32 *)a[2]);
     case 41: return (f = file_get(fd)) ? ok((u64)fd_add(f, false, 0)) : fail(EBADF);
     case 90: return dup_to(fd, (i32)a[1]);
     case 42: return make_pipe();

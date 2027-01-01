@@ -3,7 +3,7 @@
 enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7 };
 enum : u32 { DICTIONARY = 1, ARRAY, SET, NUMBER, SYMBOL = 8, CHARS, DATA, FLAG, END = 0x80000000 };
 enum { RECURSIVE = 1, PARENTS = 2 };
-enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, HID, NODES };
+enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, HID, DRIVE, DISK, SYSTEM_VOLUME, BOOT_VOLUME, NODES };
 
 typedef struct Property {
     const char *name;
@@ -28,11 +28,19 @@ static const Property HID_INPUT[] = {
     WORD("HIDMouseKeysOptionToggles", 0), LONG("HIDAutoDimThreshold", 300000000000), {"HIDKeyboardModifierMappingPairs", ARRAY, 0},
 };
 
+static const Property INTERCONNECT[] = {STR("Physical Interconnect", "Apple Fabric"), STR("Physical Interconnect Location", "Internal")};
+
+#define VOLUME(number, minor, whole, id) { \
+    STR("BSD Name", "disk1" number), WORD("BSD Major", 1), WORD("BSD Minor", minor), WORD("BSD Unit", 1), STR("UUID", id), \
+    {"Whole", FLAG, whole}, {"Leaf", FLAG, !whole}, {"Open", FLAG, 1}, {"Writable", FLAG, 1}, {"Ejectable", FLAG, 0}, {"Removable", FLAG, 0}, \
+    LONG("Size", 1ull << 40), LONG("Preferred Block Size", 4096), STR("Content", "41504653-0000-11AA-AA11-00306543ECAC"), \
+}
+
 static const struct {
     const char *name, *classes;
     u32 parent;
     bool tree;
-    Property property[8];
+    Property property[14];
 } NODE[NODES] = {
     [ROOT] = {"Root", "IORegistryEntry:OSObject", ROOT, true},
     [PLATFORM] = {"J274AP", "IOPlatformExpertDevice:IOService:IORegistryEntry:OSObject", ROOT, true, {
@@ -52,6 +60,10 @@ static const struct {
     [OPTIONS] = {"options", "IODTNVRAM:IOService:IORegistryEntry:OSObject", PLATFORM, true},
     [SURFACE] = {"IOSurfaceRoot", "IOSurfaceRoot:IOService:IORegistryEntry:OSObject", RESOURCES},
     [HID] = {"IOHIDSystem", "IOHIDSystem:IOService:IORegistryEntry:OSObject", RESOURCES, false, {DICT("HIDParameters", HID_INPUT)}},
+    [DRIVE] = {"QuinceDisk", "IOBlockStorageDevice:IOService:IORegistryEntry:OSObject", PLATFORM, false, {DICT("Protocol Characteristics", INTERCONNECT)}},
+    [DISK] = {"AppleAPFSMedia", "AppleAPFSMedia:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DRIVE, false, VOLUME("", 4, 1, "3E1E5D0C-27A3-4B0E-9C55-5175696E0001")},
+    [SYSTEM_VOLUME] = {"Macintosh HD", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s1", 5, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0011")},
+    [BOOT_VOLUME] = {"Preboot", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s2", 6, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0012")},
 };
 static_assert(NODES <= countof(K->io_node));
 
@@ -114,6 +126,13 @@ static bool same(const u8 *value, const char *s)
     return (type == CHARS || type == SYMBOL) && strnlen((const char *)value + 4, n) == len && !memcmp(value + 4, s, len);
 }
 
+static bool has(u32 node, const u8 *name, const u8 *value)
+{
+    for (const Property *v = NODE[node].property; v < NODE[node].property + countof(NODE[node].property) && v->name; v++)
+        if (v->type == CHARS && same(name, v->name)) return same(value, v->text);
+    return false;
+}
+
 static bool matches(u32 node, const u8 *p, const u8 *end)
 {
     u32 count = rd32(p + 4) & 0xFFFFFF;
@@ -129,7 +148,7 @@ static bool matches(u32 node, const u8 *p, const u8 *end)
             if (!same(value, NODE[node].name)) return false;
         } else if (same(p, "IORegistryEntryID")) {
             if (rd64(value + 4) != 0x100000100 + node) return false;
-        } else {
+        } else if (!has(node, p, value)) {
             if (trace) tracef("[%u] IOKit match key %.40s\n", task->pid, (const char *)p + 4);
             return false;
         }

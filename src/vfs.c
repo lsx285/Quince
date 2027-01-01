@@ -34,11 +34,16 @@ i32 nt_errno(NTSTATUS st)
     return EIO;
 }
 
+constexpr u64 ROOT_INODE = 2;
+static u64 root_id;
+
 void vfs_init(const wchar_t *dir)
 {
     GetFullPathNameW(dir, MAX_PATH, root_path, nullptr);
     root = CreateFileW(root_path, FILE_TRAVERSE | FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (root == INVALID_HANDLE_VALUE) die("cannot open root %ls (%lu)", root_path, GetLastError());
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileInformationByHandle(root, &info)) root_id = (u64)info.nFileIndexHigh << 32 | info.nFileIndexLow;
 }
 
 i32 to_wide(const char *s, u32 n, wchar_t *out, u32 cap)
@@ -124,8 +129,11 @@ static bool handle_name(HANDLE h, Name *n)
     return NtQueryInformationFile(h, &io, n, sizeof *n, 9) >= 0;
 }
 
+u64 vfs_inode(u64 id) { return id == root_id ? ROOT_INODE : id; }
+
 i32 vfs_by_id(u64 id, char *out, u32 cap)
 {
+    if (id == ROOT_INODE) id = root_id;
     UNICODE_STRING name = {8, 8, (wchar_t *)&id};
     OBJECT_ATTRIBUTES oa = {sizeof oa, root, &name};
     IO_STATUS_BLOCK io;
