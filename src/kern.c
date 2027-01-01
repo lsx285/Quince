@@ -270,6 +270,8 @@ Task *task_new(Task *parent)
         t->pgid = parent->pgid;
         t->sid = parent->sid;
         t->umask = parent->umask;
+        t->log = parent->log;
+        t->traced = parent->traced;
         memcpy(t->cwd, parent->cwd, sizeof t->cwd);
         if (parent->special[4]) boot = parent->special[4];
     }

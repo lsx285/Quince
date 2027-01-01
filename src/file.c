@@ -223,11 +223,9 @@ static void device_stat(u32 kind, Stat *s)
     else if (kind < countof(rdev)) s->rdev = rdev[kind];
 }
 
-i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
+static i32 stat_real(const char *real, Stat *s)
 {
-    char real[1024];
-    i32 err = path_at(dir, path, follow, real);
-    if (err) return err;
+    i32 err;
     u32 kind = device_kind(real);
     if (kind != ~0u) {
         device_stat(kind, s);
@@ -238,6 +236,13 @@ i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
     err = stat_handle(h, s);
     NtClose(h);
     return err;
+}
+
+i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, follow, real);
+    return err ? err : stat_real(real, s);
 }
 
 static i32 stat_file(File *f, Stat *s)
@@ -395,29 +400,38 @@ static Ret seek(i32 fd, i64 off, u32 whence)
     return ok((u64)off);
 }
 
-static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
+static bool next_entry(File *f)
 {
-    File *f = file_get(fd);
-    if (!f) return fail(EBADF);
-    if (f->kind != F_DIR) return fail(ENOTDIR);
     if (!f->dir) {
         lock();
         f->dir = kalloc(DIR_BUF);
         unlock();
     }
+    if (f->dir_end) return false;
+    if (f->dir_pos < f->dir_len) return true;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtQueryDirectoryFile(f->h, nullptr, nullptr, nullptr, &io, f->dir, DIR_BUF, INFO_ID_FULL_DIR, FALSE, nullptr, !f->cookie);
+    f->dir_end = st < 0;
+    f->dir_pos = 0;
+    f->dir_len = (u32)io.Information;
+    return !f->dir_end;
+}
+
+static void skip_entry(File *f)
+{
+    u32 next = rd32(f->dir + f->dir_pos);
+    f->dir_pos = next ? f->dir_pos + next : f->dir_len;
+    f->cookie++;
+}
+
+static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    if (f->kind != F_DIR) return fail(ENOTDIR);
     u64 limit = size >= 1024 ? size - 4 : size, n = 0;
     if (base) *base = f->cookie;
-    while (!f->dir_end) {
-        if (f->dir_pos >= f->dir_len) {
-            IO_STATUS_BLOCK io;
-            NTSTATUS st = NtQueryDirectoryFile(f->h, nullptr, nullptr, nullptr, &io, f->dir, DIR_BUF, INFO_ID_FULL_DIR, FALSE, nullptr, !f->cookie);
-            if (st < 0) {
-                f->dir_end = true;
-                break;
-            }
-            f->dir_pos = 0;
-            f->dir_len = (u32)io.Information;
-        }
+    while (next_entry(f)) {
         const u8 *e = f->dir + f->dir_pos;
         char name[800];
         u32 len = from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name), rec = (21 + len + 1 + 7) & ~7u;
@@ -426,7 +440,7 @@ static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
         u32 attrs = rd32(e + 56), tag = rd32(e + 64);
         u64 ino = rd64(e + 72);
         memset(d, 0, rec);
-        f->cookie++;
+        skip_entry(f);
         memcpy(d, &ino, 8);
         memcpy(d + 8, &f->cookie, 8);
         memcpy(d + 16, &(u16){(u16)rec}, 2);
@@ -434,8 +448,6 @@ static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
         d[20] = attrs & FILE_ATTRIBUTE_REPARSE_POINT && tag == 0xA000001D ? 10 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8;
         memcpy(d + 21, name, len);
         n += rec;
-        u32 next = rd32(e);
-        f->dir_pos = next ? f->dir_pos + next : f->dir_len;
     }
     if (size >= 1024) *(u32 *)(buf + size - 4) = f->dir_end;
     return ok(n);
@@ -641,6 +653,86 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
     return fail(ENOTTY);
 }
 
+static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 *tmp)
+{
+    u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], type = s->mode & S_FMT;
+    u8 *p = tmp + 4, *refs[2] = {};
+#define PUT(T, v) do { T x_ = (v); memcpy(p, &x_, sizeof x_); p += sizeof x_; } while (0)
+    if (common & 0x80000000) {
+        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, 0};
+        memcpy(p, got, 20), p += 20;
+    }
+    if (common & 0x20000000) PUT(u32, 0);
+    if (common & 1) refs[0] = p, p += 8;
+    if (common & 2) PUT(u32, DEVICE);
+    if (common & 4) PUT(u64, DEVICE | 26ull << 32);
+    if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
+    if (common & 0x10) PUT(u32, 24);
+    if (common & 0x20) PUT(u64, s->ino);
+    if (common & 0x40) PUT(u64, s->ino);
+    if (common & 0x80) PUT(u64, 2);
+    if (common & 0x100) PUT(u32, 0x7E);
+    const i64 t[4] = {s->btime, s->mtime, s->ctime, s->atime};
+    for (u32 i = 0; i < 4; i++)
+        if (common & 0x200 << i) {
+            PUT(i64, t[i] / 1000000000);
+            PUT(i64, t[i] % 1000000000);
+        }
+    if (common & 0x2000) memset(p, 0, 16), p += 16;
+    if (common & 0x4000) memset(p, 0, 32), p += 32;
+    if (common & 0x8000) PUT(u32, 501);
+    if (common & 0x10000) PUT(u32, 20);
+    if (common & 0x20000) PUT(u32, s->mode);
+    if (common & 0x40000) PUT(u32, 0);
+    if (common & 0x80000) PUT(u32, 0);
+    if (common & 0x200000) PUT(u32, 7);
+    if (common & 0x2000000) PUT(u64, s->ino);
+    if (common & 0x4000000) PUT(u64, 2);
+    if (common & 0x8000000) refs[1] = p, p += 8;
+    if (common & 0x10000000) {
+        PUT(i64, s->btime / 1000000000);
+        PUT(i64, s->btime % 1000000000);
+    }
+    if (common & 0x40000000) PUT(u32, 0);
+    if (vol) {
+        static const u64 cap[4] = {0x3FFFFF00000000, 0, 0x3FFFFF00000000, 0};
+        if (vol & 1u << 31) vol &= ~(1u << 31);
+        if (vol & 4) PUT(u64, 1ull << 40);
+        if (vol & 8) PUT(u64, 1ull << 39);
+        if (vol & 0x10) PUT(u64, 1ull << 39);
+        if (vol & 0x20000) memcpy(p, cap, 32), p += 32;
+        if (vol & 0x40000) memset(p, 0, 16), p += 16;
+    }
+    if (type == S_DIR) {
+        if (dirs & 1) PUT(u32, s->nlink);
+        if (dirs & 2) PUT(u32, 1);
+        if (dirs & 4) PUT(u32, 0);
+    } else {
+        if (files & 1) PUT(u32, s->nlink);
+        if (files & 2) PUT(u64, s->size);
+        if (files & 4) PUT(u64, s->alloc);
+        if (files & 8) PUT(u32, 4096);
+        if (files & 0x20) PUT(u32, 0);
+        if (files & 0x200) PUT(u64, s->size);
+        if (files & 0x400) PUT(u64, s->alloc);
+        if (files & 0x1000) PUT(u64, 0);
+        if (files & 0x2000) PUT(u64, 0);
+    }
+    const char *leaf = strrchr(real, '/');
+    char full[1040];
+    snprintf(full, sizeof full, "/%s", real);
+    const char *names[2] = {*real ? leaf ? leaf + 1 : real : "Macintosh HD", full};
+    for (u32 i = 0; i < 2; i++) {
+        if (!refs[i]) continue;
+        u32 n = (u32)strlen(names[i]) + 1, ref[2] = {(u32)(p - refs[i]), n};
+        memcpy(refs[i], ref, 8);
+        memcpy(p, names[i], n);
+        memset(p + n, 0, 4);
+        p += (n + 3) & ~3u;
+    }
+    return (u32)(p - tmp);
+}
+
 static Ret attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 buf, u64 size, u32 opts)
 {
     Stat s;
@@ -657,84 +749,38 @@ static Ret attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 bu
         strcpy(real, f->path);
     }
     if (err) return fail(err);
-    u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], type = s.mode & S_FMT;
-    u8 tmp[4096], *p = tmp + 4, *refs[2] = {};
-#define PUT(T, v) do { T x_ = (v); memcpy(p, &x_, sizeof x_); p += sizeof x_; } while (0)
-    if (common & 0x80000000) {
-        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, 0};
-        memcpy(p, got, 20), p += 20;
-    }
-    if (common & 1) refs[0] = p, p += 8;
-    if (common & 2) PUT(u32, DEVICE);
-    if (common & 4) PUT(u64, DEVICE | 26ull << 32);
-    if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
-    if (common & 0x10) PUT(u32, 24);
-    if (common & 0x20) PUT(u64, s.ino);
-    if (common & 0x40) PUT(u64, s.ino);
-    if (common & 0x80) PUT(u64, 2);
-    if (common & 0x100) PUT(u32, 0x7E);
-    const i64 t[4] = {s.btime, s.mtime, s.ctime, s.atime};
-    for (u32 i = 0; i < 4; i++)
-        if (common & 0x200 << i) {
-            PUT(i64, t[i] / 1000000000);
-            PUT(i64, t[i] % 1000000000);
-        }
-    if (common & 0x2000) memset(p, 0, 16), p += 16;
-    if (common & 0x4000) memset(p, 0, 32), p += 32;
-    if (common & 0x8000) PUT(u32, 501);
-    if (common & 0x10000) PUT(u32, 20);
-    if (common & 0x20000) PUT(u32, s.mode);
-    if (common & 0x40000) PUT(u32, 0);
-    if (common & 0x80000) PUT(u32, 0);
-    if (common & 0x200000) PUT(u32, 7);
-    if (common & 0x2000000) PUT(u64, s.ino);
-    if (common & 0x4000000) PUT(u64, 2);
-    if (common & 0x8000000) refs[1] = p, p += 8;
-    if (common & 0x10000000) {
-        PUT(i64, s.btime / 1000000000);
-        PUT(i64, s.btime % 1000000000);
-    }
-    if (common & 0x40000000) PUT(u32, 0);
-    if (vol) {
-        static const u64 cap[4] = {0x3FFFFF00000000, 0, 0x3FFFFF00000000, 0};
-        if (vol & 1u << 31) vol &= ~(1u << 31);
-        if (vol & 4) PUT(u64, 1ull << 40);
-        if (vol & 8) PUT(u64, 1ull << 39);
-        if (vol & 0x10) PUT(u64, 1ull << 39);
-        if (vol & 0x20000) memcpy(p, cap, 32), p += 32;
-        if (vol & 0x40000) memset(p, 0, 16), p += 16;
-    }
-    if (type == S_DIR) {
-        if (dirs & 1) PUT(u32, s.nlink);
-        if (dirs & 2) PUT(u32, 1);
-        if (dirs & 4) PUT(u32, 0);
-    } else {
-        if (files & 1) PUT(u32, s.nlink);
-        if (files & 2) PUT(u64, s.size);
-        if (files & 4) PUT(u64, s.alloc);
-        if (files & 8) PUT(u32, 4096);
-        if (files & 0x20) PUT(u32, 0);
-        if (files & 0x200) PUT(u64, s.size);
-        if (files & 0x400) PUT(u64, s.alloc);
-        if (files & 0x1000) PUT(u64, 0);
-        if (files & 0x2000) PUT(u64, 0);
-    }
-    const char *leaf = strrchr(real, '/');
-    char full[1040];
-    snprintf(full, sizeof full, "/%s", real);
-    const char *names[2] = {*real ? leaf ? leaf + 1 : real : "Macintosh HD", full};
-    for (u32 i = 0; i < 2; i++) {
-        if (!refs[i]) continue;
-        u32 n = (u32)strlen(names[i]) + 1, ref[2] = {(u32)(p - refs[i]), n};
-        memcpy(refs[i], ref, 8);
-        memcpy(p, names[i], n);
-        memset(p + n, 0, 4);
-        p += (n + 3) & ~3u;
-    }
-    u32 total = (u32)(p - tmp);
+    u8 tmp[4096];
+    u32 total = pack_attributes(&s, real, list, tmp);
     memcpy(tmp, &total, 4);
     memcpy((void *)buf, tmp, min(size, (u64)total));
     return ok(0);
+}
+
+static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    if (f->kind != F_DIR) return fail(ENOTDIR);
+    u64 count = 0, n = 0;
+    while (next_entry(f)) {
+        const u8 *e = f->dir + f->dir_pos;
+        char real[1900], name[800];
+        from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name);
+        snprintf(real, sizeof real, "%s%s%s", f->path, *f->path ? "/" : "", name);
+        Stat s;
+        u8 tmp[4096];
+        if (strcmp(name, ".") && strcmp(name, "..") && !stat_real(real, &s)) {
+            u32 total = pack_attributes(&s, real, list, tmp), full = (total + 7) & ~7u;
+            if (n + full > size) return count ? ok(count) : fail(ERANGE);
+            memset(tmp + total, 0, full - total);
+            memcpy(tmp, &full, 4);
+            memcpy((u8 *)buf + n, tmp, full);
+            n += full;
+            count++;
+        }
+        skip_entry(f);
+    }
+    return ok(count);
 }
 
 static void put_statfs(u64 to)
@@ -873,6 +919,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 200: return on_path(AT_FDCWD, p0, true, GENERIC_WRITE, truncate_handle, &a[1]);
     case 201: return (f = file_get(fd)) ? truncate_handle(f->h, &a[1]) : fail(EBADF);
     case 220: return attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
+    case 461: return bulk_attributes(fd, (const u32 *)a[1], a[2], a[3]);
     case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
     case 221: case 229: case 524: return ok(0);

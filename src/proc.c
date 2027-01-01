@@ -40,7 +40,7 @@ static const Node nodes[] = {
     {"kern.hostname", "quince.local", 0, STR, 1, 10},
     {"kern.ngroups", nullptr, 16, NUM, 1, 18},
     {"kern.maxfilesperproc", nullptr, FDS, NUM, 1, 29},
-    {"kern.osversion", "26D5", 0, STR, 1, 65},
+    {"kern.osversion", "26C91", 0, STR, 1, 65},
     {"kern.boottime", nullptr, 0, TIME, 1, 21},
     {"kern.safeboot", nullptr, 0, NUM, 1, 66},
     {"kern.osproductversion", "27.3.1", 0, STR},
@@ -365,11 +365,16 @@ static Ret thread_finish(Cpu *c, u64 stack, u64 size, u32 port, u32 sem)
     ExitThread(0);
 }
 
-static Ret time_of_day(u64 tv, u64 zone, u64 mach)
+u64 wall_time(void)
 {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
-    u64 us = ((u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10 - 11644473600000000;
+    return (((u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) - 116444736000000000) * 100;
+}
+
+static Ret time_of_day(u64 tv, u64 zone, u64 mach)
+{
+    u64 us = wall_time() / 1000;
     if (tv) {
         *(u64 *)tv = us / 1000000;
         *(u32 *)(tv + 8) = (u32)(us % 1000000);
@@ -435,6 +440,11 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 294: if (a[0] + 1 > 1) *(u64 *)a[0] = cache_base; return ok(0);
     case 327: return ok(0);
+    case 494: return fail(ESRCH);
+    case 334: case 423: {
+        i32 e = semaphore_sleep((u32)a[0], (u32)a[1], a[2], a[3], (i64)a[4], (u32)a[5]);
+        return e ? fail(e) : ok(0);
+    }
     case 336: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[4], (u32)a[5]);
     case 360: return thread_create(a[0], a[1], a[2], a[3], (u32)a[4]);
     case 361: return thread_finish(c, a[0], a[1], (u32)a[2], (u32)a[3]);

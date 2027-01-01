@@ -432,6 +432,8 @@ static u32 construct(const u64 *a)
     return 0;
 }
 
+static u32 semaphore_signal(u32 name, bool all);
+
 static u32 semaphore_wait(u32 name, u64 deadline)
 {
     Entry *e = entry_of(task, name);
@@ -447,6 +449,20 @@ static u32 semaphore_wait(u32 name, u64 deadline)
     else if (p->object) p->object--, err = 0;
     port_unref(p);
     return err;
+}
+
+i32 semaphore_sleep(u32 wait, u32 signal, bool timed, bool relative, i64 sec, u32 nsec)
+{
+    u64 t = (u64)sec * 1000000000 + nsec;
+    lock();
+    if (signal) semaphore_signal(signal, false);
+    if (timed && !relative) t = t > wall_time() ? t - wall_time() : 0;
+    u64 deadline = timed ? mach_time() + t : FOREVER;
+    u32 r = 0;
+    if (wait) r = semaphore_wait(wait, deadline);
+    else while (!r) r = (u32)sleep_on(&self->alt_sp, deadline);
+    unlock();
+    return !r ? 0 : r == KERN_ABORTED || r == EINTR ? EINTR : r == KERN_OPERATION_TIMED_OUT || r == ETIMEDOUT ? ETIMEDOUT : EINVAL;
 }
 
 static u32 semaphore_signal(u32 name, bool all)
@@ -572,6 +588,11 @@ u64 mach_trap(Cpu *c, u32 n, const u64 *a)
     case 47: return mach_msg2(a);
     case 59: case 60: case 61: SwitchToThread(); return 0;
     case 89: *(u64 *)a[0] = 1ull << 32 | 1; return 0;
+    case 43: {
+        u64 first = (u64)_InterlockedExchangeAdd64((volatile i64 *)&K->next_activity, (i64)a[1]) + 1;
+        *(u64 *)a[2] = first;
+        return 0;
+    }
     case 90: {
         u64 now = mach_time();
         if (a[0] > now) Sleep((DWORD)((a[0] - now) / 1000000));

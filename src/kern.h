@@ -153,7 +153,7 @@ typedef struct {
     bool stopping;
     Port *host, *host_priv, *clock[2], *launchd;
     u32 next_pid;
-    u64 next_tid, slots[THREADS / 64];
+    u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     struct Lock **locks;
     alignas(64) volatile u32 lock;
@@ -204,6 +204,8 @@ typedef struct {
 } MsgArgs;
 
 u32 mach_msg(MsgArgs *a);
+u64 wall_time(void);
+i32 semaphore_sleep(u32 wait, u32 signal, bool timed, bool relative, i64 sec, u32 nsec);
 u32 mach_msg2(const u64 *x);
 Msg *msg_new(u32 size, u32 ndesc);
 u32 msg_bytes(const Port *p, u64 opts);
