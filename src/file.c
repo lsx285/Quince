@@ -659,7 +659,7 @@ static Ret control(i32 fd, u32 cmd, u64 arg)
     case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
     case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
     case 7: case 8: case 9: case 10: case 66: case 90: case 91: case 92: case 93: case 94: return file_lock(f, cmd, arg);
-    case 42: case 44: case 45: case 48: case 51: case 62: case 68: case 73: case 85: case 95: case 99: case 104: return ok(0);
+    case 42: case 44: case 45: case 48: case 51: case 62: case 68: case 73: case 74: case 85: case 95: case 99: case 104: return ok(0);
     case 50: case 102: snprintf((char *)arg, 1024, "/%s", f->path); return ok(0);
     case 59: case 61: case 83: case 97: *(u64 *)arg = ~0ull; return ok(0);
     case 98: return ok(0);
@@ -1067,14 +1067,11 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
     case 221: case 229: case 524: return ok(0);
-    case 234: case 235: return fail(ENOATTR);
+    case 234: case 235: case 236: case 237: case 238: case 239: case 240: case 241: return xattr_call(n, a);
     case 242: case 245:
         if (a[1] == 0x40084A6A) return *(u64 *)a[2] = 0, ok(0);
         tracef("[%u] fsctl %llx\n", task->pid, a[1]);
         return fail(ENOTTY);
-    case 236: case 237: return ok(0);
-    case 238: case 239: return fail(ENOATTR);
-    case 240: case 241: return ok(0);
     case 341: case 342: case 343:
         if (a[3]) *(u64 *)a[3] = 0;
         return file_call((u32[]){338, 340, 339}[n - 341], a, known);
