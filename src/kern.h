@@ -178,6 +178,7 @@ typedef struct {
     struct Lock **locks;
     struct Surface *surfaces;
     u32 surface_id, shown, dirty[4];
+    Port *touch;
     alignas(64) volatile u32 lock;
 } Kernel;
 
@@ -218,6 +219,9 @@ typedef struct {
 } Shown;
 void surface_present(const Msg *m);
 bool surface_shown(Shown *out);
+typedef enum { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP } Phase;
+void touch_register(Port *p);
+void touch_send(double x, double y, Phase phase);
 HANDLE frame_event(void);
 void show_main(const wchar_t *dir);
 void surface_unport(Port *p);

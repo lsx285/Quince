@@ -194,6 +194,7 @@ static u32 send(const MsgArgs *a)
         return 0;
     }
     if (m->id == PRESENT && m->ndesc == 1 && m->desc[0].port && m->desc[0].port->kind == PORT_SURFACE) surface_present(m);
+    if (!m->id && m->size == HEADER && m->local && m->local_type == MOVE_SEND && strstr(task->path, "/backboardd")) touch_register(m->local);
     while (p->count >= p->qlimit && m->remote_type != MOVE_ONCE && !p->dead) {
         bool timed = a->opts & SEND_TIMEOUT;
         i32 r = timed && !a->timeout ? ETIMEDOUT : sleep_on(&p->qlimit, timed ? a->deadline : FOREVER);

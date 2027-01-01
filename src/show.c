@@ -110,9 +110,28 @@ static void refresh(HWND window)
     draw(window);
 }
 
+static void touch(HWND window, LPARAM l, Phase phase)
+{
+    RECT r;
+    GetClientRect(window, &r);
+    double x = (double)(i16)LOWORD(l) / r.right, y = (double)(i16)HIWORD(l) / r.bottom;
+    touch_send(min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0), phase);
+}
+
 static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
 {
+    static u64 moved;
     switch (id) {
+    case WM_LBUTTONDOWN:
+        SetCapture(window);
+        touch(window, l, TOUCH_DOWN);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (GetCapture() == window && mach_time() - moved >= 16000000) moved = mach_time(), touch(window, l, TOUCH_MOVE);
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == window) ReleaseCapture(), touch(window, l, TOUCH_UP);
+        return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     case WM_PAINT:
         ValidateRect(window, nullptr);
