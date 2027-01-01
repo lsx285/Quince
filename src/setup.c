@@ -117,7 +117,7 @@ static void keep_programs(const wchar_t *root)
         L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig"};
     static const wchar_t *const daemons[] = {
         L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
-        L"com.apple.coreservicesd", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated"};
+        L"com.apple.coreservicesd", L"com.apple.bsd.dirhelper", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated"};
     wchar_t path[1024];
     for (u32 i = 0; i < countof(boot); i++) {
         swprintf(path, countof(path), L"%ls\\%ls", root, boot[i]);

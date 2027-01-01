@@ -169,7 +169,7 @@ void drop_right(Port *p, u8 carried)
     if (carried == MOVE_SEND) {
         p->srights--;
         check_senders(p);
-        if (!p->srights && !p->dead && (p->kind == PORT_MEMORY || p->kind == PORT_IDENTITY)) port_destroy(p);
+        if (!p->srights && !p->dead && p->object && (p->kind == PORT_MEMORY || p->kind == PORT_IDENTITY || p->kind == PORT_FILE)) port_destroy(p);
     } else if (carried == MOVE_ONCE) {
         p->sorights--;
         if (!p->dead && p->kind == PORT_MSG) {

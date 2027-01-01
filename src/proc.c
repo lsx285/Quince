@@ -490,6 +490,28 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         return ok(0);
     }
     case 429: return ok(task->cred.asid);
+    case 430: {
+        File *f = file_get((i32)a[0]);
+        if (!f) return fail(EBADF);
+        f = file_export(f);
+        lock();
+        *(u32 *)a[1] = give_right(task, port_new(PORT_FILE, (u64)f), RIGHT_SEND);
+        unlock();
+        return ok(0);
+    }
+    case 431: {
+        lock();
+        Entry *e = entry_of(task, (u32)a[0]);
+        File *f = e && e->port->kind == PORT_FILE ? (File *)e->port->object : nullptr;
+        if (f) f->refs++;
+        unlock();
+        if (!f) return fail(EINVAL);
+        i32 fd = fd_add(file_import(f), true, 0);
+        lock();
+        file_drop(f);
+        unlock();
+        return fd < 0 ? fail(EMFILE) : ok((u32)fd);
+    }
     case 75: return a[2] == 11 && !vm_zero(a[0], a[1]) ? fail(EPERM) : ok(0);
     case 65: case 78: case 203: case 204: case 324: case 325: return ok(0);
     case 73: return vm_unmap(a[0], a[1]) ? fail(EINVAL) : ok(0);
@@ -547,11 +569,13 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 372: return ok(self->tid);
     case 381: {
+        constexpr u32 CONTAINER_PATH = 4;
         const char *policy = (const char *)a[0];
         if (!strcmp(policy, "AMFI") && a[1] == 0x5A) {
             *(u64 *)((u64 *)a[2])[1] = 0x1FF;
             return ok(0);
         }
+        if (!strcmp(policy, "Sandbox") && a[1] == CONTAINER_PATH) return fail(ENOENT);
         if (!strcmp(policy, "Sandbox") || !strcmp(policy, "Quarantine")) return ok(0);
         tracef("mac_syscall %s %llu\n", policy, a[1]);
         return fail(ENOSYS);

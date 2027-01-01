@@ -837,11 +837,10 @@ static BOOL WINAPI on_break(DWORD type)
     return TRUE;
 }
 
-int client_main(const wchar_t *dir, int argc, char **argv)
+int client_main(const wchar_t *dir, bool root, char **argv)
 {
     static char extra[2048];
     char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/Users/quince", "USER=quince", "LOGNAME=quince", "SHELL=/bin/zsh", "TMPDIR=/tmp/", "TERM=xterm-256color", "LANG=en_US.UTF-8", nullptr, nullptr};
-    (void)argc;
     watch_crashes();
     GetFullPathNameW(dir, MAX_PATH, root_dir, nullptr);
     vfs_init(dir);
@@ -856,7 +855,7 @@ int client_main(const wchar_t *dir, int argc, char **argv)
     if (GetEnvironmentVariableA("QUINCE_ENV", extra, sizeof extra)) env[countof(env) - 2] = extra;
     lock();
     task = task_new(K->kernel);
-    task->cred = LOCAL_USER;
+    task->cred = root ? LOCAL_ROOT : LOCAL_USER;
     strcpy(task->login, "quince");
     set_port(&task->special[4], K->init->registered[0]);
     task->winpid = GetCurrentProcessId();

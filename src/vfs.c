@@ -177,15 +177,29 @@ static u32 lx_add(LxEa *e, u32 n, const char *name, u32 v)
     return n + 1;
 }
 
+HANDLE reopen(HANDLE h, ACCESS_MASK access)
+{
+    HANDLE own;
+    UNICODE_STRING none = {};
+    OBJECT_ATTRIBUTES oa = {sizeof oa, h, &none, 0, nullptr, nullptr};
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtCreateFile(&own, access | SYNCHRONIZE, &oa, &io, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+    return st < 0 ? nullptr : own;
+}
+
 NTSTATUS set_lx(HANDLE h, const char *name, u32 v)
 {
-    LxEa e;
+    struct {
+        LxEa e;
+        u32 more;
+    } e = {};
     IO_STATUS_BLOCK io;
-    ULONG size = lx_add(&e, 0, name, v) * sizeof e;
+    ULONG size = lx_add(&e.e, 0, name, v) * sizeof(LxEa);
+    if (!strcmp(name, LX_FLAGS)) e.e.vlen = 8, size = sizeof e;
     NTSTATUS st = NtSetEaFile(h, &io, &e, size);
     if (st != STATUS_ACCESS_DENIED) return st;
-    HANDLE own = ReOpenFile(h, FILE_READ_EA | FILE_WRITE_EA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
-    if (own == INVALID_HANDLE_VALUE) return st;
+    HANDLE own = reopen(h, FILE_READ_EA | FILE_WRITE_EA);
+    if (!own) return st;
     st = NtSetEaFile(own, &io, &e, size);
     NtClose(own);
     return st;

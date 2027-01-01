@@ -84,6 +84,7 @@ typedef struct {
 } Cred;
 
 #define LOCAL_USER ((Cred){501, 20, 501, 20, 501, 20, 501, 100000})
+#define LOCAL_ROOT ((Cred){0, 0, 0, 0, 0, 0, 501, 100000})
 
 struct Task {
     Task *next, *parent;
@@ -258,7 +259,7 @@ void stop_main(const wchar_t *dir);
 void list_main(const wchar_t *dir);
 void guest_main(const wchar_t *dir);
 void server_main(const wchar_t *dir);
-int client_main(const wchar_t *dir, int argc, char **argv);
+int client_main(const wchar_t *dir, bool root, char **argv);
 void symbol(u64 at, char *out, size_t cap);
 
 struct Note {

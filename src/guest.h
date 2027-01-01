@@ -69,5 +69,7 @@ u32 from_wide(const wchar_t *s, u32 n, char *out, u32 cap);
 #define LX_UID "$LXUID"
 #define LX_GID "$LXGID"
 #define LX_MODE "$LXMOD"
+#define LX_FLAGS "$LXDEV"
+HANDLE reopen(HANDLE h, ACCESS_MASK access);
 NTSTATUS set_lx(HANDLE h, const char *name, u32 v);
 void vm_release(HANDLE section);

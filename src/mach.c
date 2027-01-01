@@ -231,6 +231,7 @@ static u32 port_call(Call *c, Task *t, u32 id)
         if (set) port_join(e->port, set->port);
         return 0;
     }
+    case 3242: return 0;
     case 3213: {
         Port *to = c->m->desc[0].port;
         u32 kind = arg32(c, 4);

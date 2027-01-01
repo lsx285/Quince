@@ -199,15 +199,16 @@ i32 stat_handle(HANDLE h, Stat *s)
     IO_STATUS_BLOCK io;
     NTSTATUS st = NtQueryInformationFile(h, &io, &i, sizeof i, INFO_LX_STAT);
     if (st == STATUS_ACCESS_DENIED) {
-        HANDLE own = ReOpenFile(h, FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-        if (own == INVALID_HANDLE_VALUE) return EACCES;
+        HANDLE own = reopen(h, FILE_READ_ATTRIBUTES | FILE_READ_EA);
+        if (!own) return EACCES;
         st = NtQueryInformationFile(own, &io, &i, sizeof i, INFO_LX_STAT);
-        CloseHandle(own);
+        NtClose(own);
     }
     if (st < 0) return nt_errno(st);
     *s = (Stat){.dev = 0x2000000, .ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
     if (i.lx & 1) s->uid = i.uid;
     if (i.lx & 2) s->gid = i.gid;
+    if (i.lx & 8) s->flags = i.major;
     bool dir = i.attrs & FILE_ATTRIBUTE_DIRECTORY;
     if (i.tag == 0xA000001D) s->mode = S_LNK | 0755;
     else s->mode = i.lx & 4 ? i.mode : dir ? S_DIR | 0755 : S_REG | 0644;
@@ -288,6 +289,7 @@ static void put_stat(const Stat *s, u64 to)
     o.size = (i64)s->size;
     o.blocks = (i64)(s->alloc + 511) / 512;
     o.blksize = 4096;
+    o.flags = s->flags;
     memcpy((void *)to, &o, sizeof o);
 }
 
@@ -626,6 +628,12 @@ static Ret owner_fn(HANDLE h, const void *p)
     return st < 0 ? fail(nt_errno(st)) : ok(0);
 }
 
+static Ret flags_fn(HANDLE h, const void *p)
+{
+    NTSTATUS st = set_lx(h, LX_FLAGS, *(const u32 *)p);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
 static Ret mode_fn(HANDLE h, const void *p) { return set_mode(h, *(const u32 *)p); }
 static Ret times_fn(HANDLE h, const void *p) { return set_times(h, p); }
 
@@ -697,8 +705,23 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
     return fail(ENOTTY);
 }
 
+static u32 entry_count(const char *real)
+{
+    i32 err;
+    u32 n = 0;
+    u8 buf[DIR_BUF];
+    IO_STATUS_BLOCK io;
+    HANDLE h = vfs_open_real(real, FILE_LIST_DIRECTORY, FILE_OPEN, FILE_DIRECTORY_FILE, 0, &err);
+    if (!h) return 0;
+    while (NtQueryDirectoryFile(h, nullptr, nullptr, nullptr, &io, buf, sizeof buf, INFO_ID_FULL_DIR, FALSE, nullptr, FALSE) >= 0)
+        for (u32 at = 0, next = 1; next; at += next, n++) next = rd32(buf + at);
+    NtClose(h);
+    return n > 2 ? n - 2 : 0;
+}
+
 static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32 opts, u8 *tmp)
 {
+    if (trace) tracef("  attributes %x %x %x %x %x options %x of %s\n", list[1], list[2], list[3], list[4], list[5], opts, real);
     u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], more = opts & 0x20 ? list[5] : 0, type = s->mode & S_FMT;
     const char *leaf = strrchr(real, '/'), *volume = "Macintosh HD";
     char full[1040];
@@ -708,14 +731,14 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
         const char *text;
     } refs[6];
     u32 nrefs = 0;
+    bool dir = type == S_DIR, all = opts & 8;
     u8 *p = tmp + 4;
 #define REF(v) (refs[nrefs].at = p, refs[nrefs++].text = (v), p += 8)
 #define PUT(T, v) do { T x_ = (v); memcpy(p, &x_, sizeof x_); p += sizeof x_; } while (0)
     if (common & 0x80000000) {
-        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, more};
+        u32 got[5] = {common & 0xDFFFFFFF, vol, dir ? dirs : 0, dir ? 0 : files, more};
         memcpy(p, got, 20), p += 20;
     }
-    if (common & 0x20000000) PUT(u32, 0);
     if (common & 1) REF(*real ? leaf ? leaf + 1 : real : volume);
     if (common & 2) PUT(u32, s->dev);
     if (common & 4) PUT(u64, s->dev | 26ull << 32);
@@ -736,9 +759,13 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
     if (common & 0x8000) PUT(u32, s->uid);
     if (common & 0x10000) PUT(u32, s->gid);
     if (common & 0x20000) PUT(u32, s->mode);
-    if (common & 0x40000) PUT(u32, 0);
+    if (common & 0x40000) PUT(u32, s->flags);
     if (common & 0x80000) PUT(u32, 0);
+    if (common & 0x100000) PUT(u32, 0);
     if (common & 0x200000) PUT(u32, 7);
+    if (common & 0x400000) PUT(u64, 8);
+    if (common & 0x800000) memset(p, 0, 16), p += 16;
+    if (common & 0x1000000) memset(p, 0, 16), p += 16;
     if (common & 0x2000000) PUT(u64, s->ino);
     if (common & 0x4000000) PUT(u64, 2);
     if (common & 0x8000000) REF(full);
@@ -777,11 +804,15 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
         if (vol & 0x20000000) PUT(u64, 0);
         if (vol & 0x40000000) memcpy(p, sets, 40), p += 40;
     }
-    if (type == S_DIR) {
+    if (dir || all) {
         if (dirs & 1) PUT(u32, s->nlink);
-        if (dirs & 2) PUT(u32, 1);
+        if (dirs & 2) PUT(u32, dir ? entry_count(real) : 0);
         if (dirs & 4) PUT(u32, 0);
-    } else {
+        if (dirs & 8) PUT(u64, s->alloc);
+        if (dirs & 0x10) PUT(u32, 4096);
+        if (dirs & 0x20) PUT(u64, s->size);
+    }
+    if (!dir || all) {
         if (files & 1) PUT(u32, s->nlink);
         if (files & 2) PUT(u64, s->size);
         if (files & 4) PUT(u64, s->alloc);
@@ -997,7 +1028,11 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 123:
         if (!(f = file_get(fd))) return fail(EBADF);
         return f->kind == F_FILE || f->kind == F_DIR ? owner_fn(f->h, (u32[]){(u32)a[1], (u32)a[2]}) : ok(0);
-    case 34: case 35: return ok(0);
+    case 34: return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, flags_fn, &(u32){(u32)a[1]});
+    case 35: {
+        File *f = file_get(fd);
+        return f && f->h ? flags_fn(f->h, &(u32){(u32)a[1]}) : fail(EBADF);
+    }
     case 33: return access_path(AT_FDCWD, p0, (u32)a[1]);
     case 466: return access_path(fd, p1, (u32)a[2]);
     case 41: return (f = file_get(fd)) ? ok((u64)fd_add(f, false, 0)) : fail(EBADF);

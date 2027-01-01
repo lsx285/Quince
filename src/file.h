@@ -27,7 +27,7 @@ struct File {
 typedef struct {
     u64 ino, size, alloc, rdev;
     i64 atime, mtime, ctime, btime;
-    u32 mode, nlink, attrs, dev, uid, gid;
+    u32 mode, nlink, attrs, dev, uid, gid, flags;
 } Stat;
 
 File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj);

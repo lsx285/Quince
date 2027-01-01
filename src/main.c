@@ -81,18 +81,19 @@ static const struct {
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc > 3 && !wcscmp(argv[1], L"run")) {
+    bool root = argc > 3 && !wcscmp(argv[1], L"sudo");
+    if (root || (argc > 3 && !wcscmp(argv[1], L"run"))) {
         char **args = calloc((size_t)argc, sizeof *args);
         for (int i = 3; i < argc; i++) {
             int n = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0, nullptr, nullptr);
             args[i - 3] = malloc((size_t)n);
             WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, args[i - 3], n, nullptr, nullptr);
         }
-        return client_main(argv[2], argc - 3, args);
+        return client_main(argv[2], root, args);
     }
     for (u32 i = 0; i < countof(commands); i++)
         if (argc == commands[i].args + 2 && !wcscmp(argv[1], commands[i].name)) return commands[i].run(argv + 2);
     for (u32 i = 0; i < countof(commands) && commands[i].help; i++) fprintf(stderr, "%s quince %s\n", i ? "      " : "usage:", commands[i].help);
-    fprintf(stderr, "       quince run <root> <program> [arguments]\n");
+    fprintf(stderr, "       quince run <root> <program> [arguments]\n       quince sudo <root> <program> [arguments]\n");
     return 2;
 }
