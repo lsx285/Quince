@@ -300,20 +300,15 @@ static Note *find_note(Kq *q, const Event *e)
 
 static i32 loop_wait(Kq *q, Event *e)
 {
-    (void)q;
     for (;;) {
         Note *n = find_note(q, e);
-        if (!n || n->fflags & WL_WAKE) {
-            if (n) drop_note(n);
-            return 0;
-        }
+        if (!n || n->fflags & WL_WAKE) return 0;
         i32 r = sleep_on(n, FOREVER);
-        if (r) {
-            if ((n = find_note(q, e))) drop_note(n);
-            return r;
-        }
+        if (r) return r;
     }
 }
+
+static bool held(const Note *n) { return (n->flags & (DISPATCH | SPECIFIC)) == (DISPATCH | SPECIFIC); }
 
 static i32 change(Kq *q, Event *e, bool *skip)
 {
@@ -323,7 +318,6 @@ static i32 change(Kq *q, Event *e, bool *skip)
     if (!n && !(e->flags & ADD)) {
         if (e->filter == WORKLOOP) {
             err = loop_state(q, e);
-            if (!err && (e->fflags & WL_COMMANDS) == WL_WAKE) return 0;
             if (e->fflags & WL_IGNORE && err == ESTALE) return 0;
         }
         return err ? err : ENOENT;
@@ -357,6 +351,10 @@ static i32 change(Kq *q, Event *e, bool *skip)
         return 0;
     }
     if (e->flags & REMOVE) {
+        if (held(n) && n->off && !(e->flags & ENABLE)) {
+            n->doomed = true;
+            return EINPROGRESS;
+        }
         if (e->filter == WORKLOOP) {
             err = loop_note(q, n, e, false);
             if (err) return e->fflags & WL_IGNORE && err == ESTALE ? 0 : err;
@@ -397,7 +395,7 @@ static i32 change(Kq *q, Event *e, bool *skip)
     }
     if (enabling) {
         n->off = false;
-        if (n->active || n->filter == READ || n->filter == WRITE || (n->filter == MACHPORT && n->obj && port_ready(n->obj))) activate(n);
+        if (n->active || n->doomed || n->filter == READ || n->filter == WRITE || (n->filter == MACHPORT && n->obj && port_ready(n->obj))) activate(n);
     }
     return 0;
 }
@@ -451,6 +449,11 @@ static bool collect(Note *n, Event *e, Space *sp)
 {
     *e = (Event){n->ident, n->filter, n->flags & ~(u16)(ADD | REMOVE | ENABLE | DISABLE | VANISHED), n->qos, n->udata, n->fflags, n->xflags, 0};
     memcpy(e->ext, n->ext, sizeof e->ext);
+    if (n->doomed) {
+        e->flags |= REMOVE | ONESHOT;
+        e->fflags = 0;
+        return true;
+    }
     bool eof = false;
     switch (n->filter) {
     case READ: case WRITE: {
@@ -539,7 +542,8 @@ static u32 scan(Kq *q, u64 out, u32 max, u32 size, Space *sp, u32 bucket)
         }
         put_event(out, got++, size, &e);
         if (e.flags & ONESHOT) {
-            drop_note(n);
+            if (held(n) && !n->doomed) n->off = n->doomed = true, n->active = false;
+            else drop_note(n);
             continue;
         }
         if (n->flags & (DISPATCH | CLEAR) || n->filter == USER) n->active = n->filter == USER && !(n->flags & CLEAR);

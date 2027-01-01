@@ -291,7 +291,7 @@ struct Note {
     i32 qos;
     i16 filter;
     u16 flags;
-    bool active, queued, off;
+    bool active, queued, off, doomed;
     u64 deadline, period;
 };
 
