@@ -300,7 +300,10 @@ static u64 poly8(u64 a, u64 b)
 
 static u64 fmlal(u64 d, u16 n, u16 m, bool sub)
 {
-    return fma_(d, fconv(n, 1, 2) ^ (sub && !is_nan(n, 1) ? sign_bit(2) : 0), fconv(m, 1, 2), 2);
+    if (sub) n ^= 0x8000;
+    if (!is_snan(d, 2) && !is_snan(n, 1) && is_snan(m, 1)) return fconv(m, 1, 2);
+    if (!is_snan(d, 2) && is_snan(n, 1)) return fconv(n, 1, 2);
+    return fma_(d, fconv(n, 1, 2), fconv(m, 1, 2), 2);
 }
 
 static bool three_same(Cpu *c, u32 i, bool scalar)
@@ -1202,7 +1205,7 @@ static bool fp_scalar(Cpu *c, u32 i)
         u32 op = i >> 12 & 15;
         if (op > 8) return false;
         u64 x = fop(map[op], n, m, fs);
-        put(&r, fs, 0, op == 8 ? x ^ (is_nan(x, fs) && (is_nan(n, fs) || is_nan(m, fs)) ? 0 : sign_bit(fs)) : x);
+        put(&r, fs, 0, op == 8 ? x ^ sign_bit(fs) : x);
         c->v[rd] = r;
         return true;
     }
