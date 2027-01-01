@@ -198,6 +198,16 @@ static u32 port_status(Call *c, Task *t)
     return 0;
 }
 
+static u32 join_set(Task *t, u32 name, u32 set_name, bool move)
+{
+    Entry *e = entry_of(t, name), *set = entry_of(t, set_name);
+    if (!e || (!set && (set_name || !move))) return KERN_INVALID_NAME;
+    if (!(e->bits & RIGHT_RECEIVE) || (set && !(set->bits & RIGHT_SET))) return KERN_INVALID_RIGHT;
+    if (move) leave_sets(e->port);
+    if (set) port_join(e->port, set->port);
+    return 0;
+}
+
 static u32 port_call(Call *c, Task *t, u32 id)
 {
     u32 name = arg32(c, 0);
@@ -224,13 +234,7 @@ static u32 port_call(Call *c, Task *t, u32 id)
         put32(c, e->bits & 1 << (16 + arg32(c, 4)) ? e->urefs : 0);
         return 0;
     case 3208: return drop_entry(t, name, 1 << (16 + arg32(c, 4)), (i32)arg32(c, 8));
-    case 3212: {
-        Entry *set = entry_of(t, arg32(c, 4));
-        if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;
-        leave_sets(e->port);
-        if (set) port_join(e->port, set->port);
-        return 0;
-    }
+    case 3212: return join_set(t, name, arg32(c, 4), true);
     case 3242: return 0;
     case 3213: {
         Port *to = c->m->desc[0].port;
@@ -631,13 +635,7 @@ static u32 locked_trap(u32 n, const u64 *a)
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         return drop_entry(task, (u32)a[1], e->bits & RIGHT_ONCE ? RIGHT_ONCE : e->bits & RIGHT_DEAD ? RIGHT_DEAD : RIGHT_SEND, -1);
     case 19: return drop_entry(task, (u32)a[1], 1 << (16 + a[2]), (i32)a[3]);
-    case 20: case 22: {
-        Entry *set = entry_of(task, (u32)a[2]);
-        if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
-        if (n == 20) leave_sets(e->port);
-        if (set) port_join(e->port, set->port);
-        return 0;
-    }
+    case 20: case 22: return join_set(task, (u32)a[1], (u32)a[2], n == 20);
     case 23:
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         port_leave(e->port, entry_of(task, (u32)a[2]) ? entry_of(task, (u32)a[2])->port : nullptr);

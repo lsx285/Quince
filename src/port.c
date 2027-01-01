@@ -490,7 +490,14 @@ u64 port_timers(Task *t)
     for (Timer *m = t->timers; m; m = m->next) {
         if (m->at <= now) {
             m->at = FOREVER;
-            if (!m->port->head) msg_post(m->port, msg_new(48, 0));
+            if (!m->port->head) {
+                Msg *tick = msg_new(48, 0);
+                tick->remote = m->port;
+                tick->remote_type = MOVE_SEND;
+                port_ref(m->port);
+                m->port->srights++;
+                msg_post(m->port, tick);
+            }
         }
         next = min(next, m->at);
     }

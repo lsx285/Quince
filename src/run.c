@@ -127,7 +127,7 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
     if (jit_fault(e, current)) return EXCEPTION_CONTINUE_EXECUTION;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     if (in_call && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[1] < GUEST_HI) {
-        if (trace) tracef("  bad pointer %llx from host %llx\n", r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
+        tracef("[%u] bad pointer %llx in call %d, host %llx\n", task->pid, r->ExceptionInformation[1], self->number, (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
         return EXCEPTION_CONTINUE_SEARCH;
     }
     tracef("fault %lx at %llx, host %llx\n", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
