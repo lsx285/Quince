@@ -1,0 +1,48 @@
+#pragma once
+#undef errno
+enum {
+#undef EPERM
+#undef ENOENT
+#undef ESRCH
+#undef EINTR
+#undef EIO
+#undef ENXIO
+#undef E2BIG
+#undef ENOEXEC
+#undef EBADF
+#undef ECHILD
+#undef EDEADLK
+#undef ENOMEM
+#undef EACCES
+#undef EFAULT
+#undef EBUSY
+#undef EEXIST
+#undef EXDEV
+#undef ENODEV
+#undef ENOTDIR
+#undef EISDIR
+#undef EINVAL
+#undef ENFILE
+#undef EMFILE
+#undef ENOTTY
+#undef EFBIG
+#undef ENOSPC
+#undef ESPIPE
+#undef EROFS
+#undef EPIPE
+#undef ERANGE
+#undef EAGAIN
+#undef ENOTSUP
+#undef ETIMEDOUT
+#undef ELOOP
+#undef ENAMETOOLONG
+#undef ENOTEMPTY
+#undef ENOSYS
+#undef EILSEQ
+#undef ENOATTR
+    EPERM = 1, ENOENT, ESRCH, EINTR, EIO, ENXIO, E2BIG, ENOEXEC, EBADF, ECHILD, EDEADLK, ENOMEM, EACCES, EFAULT,
+    EBUSY = 16, EEXIST, EXDEV, ENODEV, ENOTDIR, EISDIR, EINVAL, ENFILE, EMFILE, ENOTTY,
+    EFBIG = 27, ENOSPC, ESPIPE, EROFS, EPIPE = 32, ERANGE = 34, EAGAIN, ENOTSUP = 45, ETIMEDOUT = 60,
+    ELOOP = 62, ENAMETOOLONG, ENOTEMPTY = 66, ENOSYS = 78, EILSEQ = 92, ENOATTR = 93,
+};
+i32 nt_errno(NTSTATUS st);

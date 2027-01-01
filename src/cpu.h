@@ -32,6 +32,7 @@ u32 cpu_step(Cpu *c);
 bool simd_step(Cpu *c, u32 i);
 u64 bitmask_imm(u32 n, u32 immr, u32 imms, u32 width);
 u64 mach_time(void);
+u64 boot_time(void);
 
 static inline u64 zr(const Cpu *c, u32 r) { return r == 31 ? 0 : c->x[r]; }
 static inline void set_zr(Cpu *c, u32 r, u64 v) { if (r != 31) c->x[r] = v; }

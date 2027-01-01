@@ -1,5 +1,7 @@
 #include "base.h"
 
+#include "kern.h"
+
 static int cmd_unxip(wchar_t **a)
 {
     unxip(a[0], a[1]);
@@ -30,6 +32,12 @@ static int cmd_undmg(wchar_t **a)
     return 0;
 }
 
+static int cmd_prepare(wchar_t **a)
+{
+    cache_prepare(a[0]);
+    return 0;
+}
+
 static const struct {
     const wchar_t *name;
     int args;
@@ -40,12 +48,23 @@ static const struct {
     {L"unaea", 2, cmd_unaea, "unaea <image.aea> <image>"},
     {L"unapfs", 2, cmd_unapfs, "unapfs <image> <dir>"},
     {L"undmg", 2, cmd_undmg, "undmg <image.dmg> <image>"},
+    {L"prepare", 1, cmd_prepare, "prepare <root>"},
 };
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc > 3 && !wcscmp(argv[1], L"run")) {
+        char **args = calloc((size_t)argc, sizeof *args);
+        for (int i = 3; i < argc; i++) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0, nullptr, nullptr);
+            args[i - 3] = malloc((size_t)n);
+            WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, args[i - 3], n, nullptr, nullptr);
+        }
+        return run_program(argv[2], argc - 3, args);
+    }
     for (u32 i = 0; i < countof(commands); i++)
         if (argc == commands[i].args + 2 && !wcscmp(argv[1], commands[i].name)) return commands[i].run(argv + 2);
     for (u32 i = 0; i < countof(commands); i++) fprintf(stderr, "%s quince %s\n", i ? "      " : "usage:", commands[i].help);
+    fprintf(stderr, "       quince run <root> <program> [arguments]\n");
     return 2;
 }

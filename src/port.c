@@ -1,0 +1,347 @@
+#include "kern.h"
+
+Port *port_new(u32 kind, u64 object)
+{
+    Port *p = kalloc(sizeof *p);
+    p->kind = kind;
+    p->object = object;
+    p->refs = 1;
+    p->qlimit = 5;
+    return p;
+}
+
+void port_ref(Port *p) { p->refs++; }
+
+void port_unref(Port *p)
+{
+    if (!--p->refs) kfree(p, sizeof *p);
+}
+
+static u32 bucket(const Port *p) { return (u64)p >> 7 & 255; }
+
+Entry *entry_of(Task *t, u32 name)
+{
+    u32 i = name >> 8;
+    if (!i || i >= t->cap) return nullptr;
+    Entry *e = &t->names[i];
+    if (!e->port || e->gen != (u8)name) return nullptr;
+    if (e->port->dead && !(e->bits & (RIGHT_RECEIVE | RIGHT_SET))) e->bits = RIGHT_DEAD;
+    return e;
+}
+
+u32 name_of(const Task *t, const Entry *e) { return (u32)(e - t->names) << 8 | e->gen; }
+
+static Entry *find_entry(Task *t, const Port *p)
+{
+    for (u32 i = t->hash[bucket(p)]; i; i = t->names[i].hash_next)
+        if (t->names[i].port == p && !(t->names[i].bits & RIGHT_ONCE)) return &t->names[i];
+    return nullptr;
+}
+
+static Entry *new_entry(Task *t, Port *p)
+{
+    u32 i = t->free;
+    if (i) {
+        t->free = t->names[i].hash_next;
+    } else {
+        for (i = 1; i < t->cap && t->names[i].urefs != 0; i++);
+        if (i == t->cap) {
+            Entry *n = kalloc(t->cap * 2 * sizeof *n);
+            memcpy(n, t->names, t->cap * sizeof *n);
+            for (u32 k = 1; k < t->cap; k++) {
+                if (!n[k].dead_name) continue;
+                Entry **r = &n[k].port->requests;
+                while (*r != &t->names[k]) r = &(*r)->request_next;
+                *r = &n[k];
+            }
+            kfree(t->names, t->cap * sizeof *n);
+            t->names = n;
+            t->cap *= 2;
+        }
+        for (u32 k = t->cap - 1; k > i; k--) {
+            if (t->names[k].urefs) continue;
+            t->names[k].hash_next = t->free;
+            t->free = k;
+        }
+    }
+    Entry *e = &t->names[i];
+    u8 gen = e->gen + 4;
+    *e = (Entry){.port = p, .gen = gen | 3, .task = t, .hash_next = t->hash[bucket(p)], .urefs = 1};
+    t->hash[bucket(p)] = i;
+    port_ref(p);
+    return e;
+}
+
+static void cancel_request(Entry *e)
+{
+    if (!e->dead_name) return;
+    Entry **r = &e->port->requests;
+    while (*r && *r != e) r = &(*r)->request_next;
+    if (*r) *r = e->request_next;
+    drop_right(e->dead_name, MOVE_ONCE);
+    e->dead_name = nullptr;
+}
+
+static void free_entry(Task *t, Entry *e)
+{
+    cancel_request(e);
+    u32 i = (u32)(e - t->names), *s = &t->hash[bucket(e->port)];
+    while (*s != i) s = &t->names[*s].hash_next;
+    *s = e->hash_next;
+    Port *p = e->port;
+    e->port = nullptr;
+    e->bits = e->urefs = 0;
+    e->hash_next = t->free;
+    t->free = i;
+    port_unref(p);
+}
+
+u32 give_right(Task *t, Port *p, u32 right)
+{
+    if (right == RIGHT_ONCE) {
+        Entry *e = new_entry(t, p);
+        e->bits = RIGHT_ONCE;
+        p->sorights++;
+        return name_of(t, e);
+    }
+    Entry *e = find_entry(t, p);
+    if (!e) {
+        e = new_entry(t, p);
+        e->bits = right;
+        if (right == RIGHT_SEND) p->srights++;
+    } else if (right == RIGHT_SEND && e->bits & RIGHT_SEND) {
+        e->urefs++;
+    } else {
+        if (right == RIGHT_SEND) p->srights++, e->urefs = 1;
+        e->bits |= right;
+    }
+    if (right & (RIGHT_RECEIVE | RIGHT_SET)) {
+        p->receiver = t;
+        p->name = name_of(t, e);
+    }
+    return name_of(t, e);
+}
+
+static void notify(Port *to, u32 id, u32 value)
+{
+    struct {
+        u32 ndr[2], value;
+    } body = {{0, 1}, value};
+    Msg *m = msg_new(36, 0);
+    m->remote = to;
+    m->remote_type = MOVE_ONCE;
+    m->id = id;
+    memcpy(m->body, &body, 12);
+    msg_post(to, m);
+}
+
+static void check_senders(Port *p)
+{
+    if (p->srights || !p->no_senders || p->dead) return;
+    Port *to = p->no_senders;
+    p->no_senders = nullptr;
+    notify(to, 70, p->make_count);
+}
+
+void drop_right(Port *p, u8 carried)
+{
+    if (carried == MOVE_SEND) {
+        p->srights--;
+        check_senders(p);
+    } else if (carried == MOVE_ONCE) {
+        p->sorights--;
+        if (!p->dead && p->kind == PORT_MSG) {
+            port_ref(p);
+            p->sorights++;
+            notify(p, 71, 0);
+        }
+    } else if (carried == MOVE_RECEIVE) {
+        port_destroy(p);
+        return;
+    }
+    port_unref(p);
+}
+
+static void leave_set(Port *p)
+{
+    if (!p->set) return;
+    Port **m = &p->set->members;
+    while (*m != p) m = &(*m)->set_next;
+    *m = p->set_next;
+    p->set = nullptr;
+}
+
+void port_join(Port *p, Port *set)
+{
+    leave_set(p);
+    if (!set) return;
+    p->set = set;
+    p->set_next = set->members;
+    set->members = p;
+    if (p->head) wake_all(set);
+}
+
+void port_destroy(Port *p)
+{
+    p->dead = true;
+    p->receiver = nullptr;
+    leave_set(p);
+    while (p->members) leave_set(p->members);
+    while (p->head) {
+        Msg *m = p->head;
+        p->head = m->next;
+        msg_free(m);
+    }
+    p->count = 0;
+    wake_all(p);
+    if (p->no_senders) {
+        Port *to = p->no_senders;
+        p->no_senders = nullptr;
+        drop_right(to, MOVE_ONCE);
+    }
+    while (p->requests) {
+        Entry *e = p->requests;
+        p->requests = e->request_next;
+        Port *to = e->dead_name;
+        e->dead_name = nullptr;
+        e->urefs++;
+        notify(to, 72, name_of(e->task, e));
+    }
+    port_unref(p);
+}
+
+i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
+{
+    Entry *e = entry_of(t, name);
+    if (!e) return KERN_INVALID_NAME;
+    Port *p = e->port;
+    *out = p;
+    switch (disposition) {
+    case MAKE_SEND:
+    case MAKE_ONCE:
+        if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;
+        port_ref(p);
+        p->make_count++;
+        if (disposition == MAKE_SEND) p->srights++;
+        else p->sorights++;
+        *carried = disposition == MAKE_SEND ? MOVE_SEND : MOVE_ONCE;
+        return 0;
+    case COPY_SEND:
+        if (!(e->bits & (RIGHT_SEND | RIGHT_DEAD))) return KERN_INVALID_RIGHT;
+        port_ref(p);
+        p->srights++;
+        *carried = MOVE_SEND;
+        return 0;
+    case MOVE_SEND:
+    case MOVE_ONCE:
+        if (e->bits & RIGHT_DEAD) {
+            port_ref(p);
+            if (disposition == MOVE_SEND) p->srights++;
+            else p->sorights++;
+            *carried = (u8)disposition;
+            if (!--e->urefs) free_entry(t, e);
+            return 0;
+        }
+        if (!(e->bits & (disposition == MOVE_SEND ? RIGHT_SEND : RIGHT_ONCE))) return KERN_INVALID_RIGHT;
+        port_ref(p);
+        *carried = (u8)disposition;
+        if (disposition == MOVE_ONCE) {
+            free_entry(t, e);
+        } else if (e->urefs > 1) {
+            e->urefs--;
+            p->srights++;
+        } else if (e->bits & RIGHT_RECEIVE) {
+            e->bits &= ~RIGHT_SEND;
+        } else {
+            free_entry(t, e);
+        }
+        return 0;
+    case MOVE_RECEIVE:
+        if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;
+        *carried = MOVE_RECEIVE;
+        leave_set(p);
+        p->receiver = nullptr;
+        if (e->bits & RIGHT_SEND) e->bits = RIGHT_SEND;
+        else free_entry(t, e);
+        return 0;
+    }
+    return KERN_INVALID_VALUE;
+}
+
+i32 drop_entry(Task *t, u32 name, u32 right, i32 delta)
+{
+    Entry *e = entry_of(t, name);
+    if (!e) return KERN_INVALID_NAME;
+    Port *p = e->port;
+    if (right == RIGHT_RECEIVE || right == RIGHT_SET) {
+        if (!(e->bits & right) || delta != -1) return KERN_INVALID_RIGHT;
+        if (e->bits & RIGHT_SEND) e->bits = RIGHT_DEAD;
+        else free_entry(t, e);
+        port_destroy(p);
+        return 0;
+    }
+    if (right == RIGHT_SEND && e->bits & RIGHT_DEAD && delta < 0) right = RIGHT_DEAD;
+    if (!(e->bits & right)) return KERN_INVALID_RIGHT;
+    if (right == RIGHT_ONCE) {
+        if (delta != -1) return delta ? KERN_INVALID_VALUE : 0;
+        port_ref(p);
+        free_entry(t, e);
+        drop_right(p, MOVE_ONCE);
+        return 0;
+    }
+    if (delta < 0 && (u32)-delta > e->urefs) return KERN_INVALID_VALUE;
+    e->urefs += delta;
+    if (e->urefs) return 0;
+    if (right == RIGHT_DEAD) {
+        e->urefs = 1;
+        free_entry(t, e);
+        return 0;
+    }
+    port_ref(p);
+    if (e->bits & RIGHT_RECEIVE) e->bits &= ~RIGHT_SEND, e->urefs = 1;
+    else free_entry(t, e);
+    drop_right(p, MOVE_SEND);
+    return 0;
+}
+
+i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
+{
+    Entry *e = entry_of(t, name);
+    if (!e) return KERN_INVALID_NAME;
+    *previous = e->dead_name;
+    if (e->dead_name) {
+        Entry **r = &e->port->requests;
+        while (*r != e) r = &(*r)->request_next;
+        *r = e->request_next;
+    }
+    e->dead_name = to;
+    if (!to) return 0;
+    if (e->bits & RIGHT_DEAD) {
+        e->dead_name = nullptr;
+        e->urefs++;
+        notify(to, 72, name);
+        return 0;
+    }
+    e->request_next = e->port->requests;
+    e->port->requests = e;
+    return 0;
+}
+
+Port *request_no_senders(Port *p, Port *to)
+{
+    Port *old = p->no_senders;
+    p->no_senders = to;
+    check_senders(p);
+    return old;
+}
+
+u32 give_carried(Task *t, Port *p, u8 carried)
+{
+    if (!p) return 0;
+    u32 name = give_right(t, p, carried == MOVE_SEND ? RIGHT_SEND : carried == MOVE_ONCE ? RIGHT_ONCE : RIGHT_RECEIVE);
+    if (carried == MOVE_RECEIVE) return name;
+    if (carried == MOVE_SEND) p->srights--;
+    else p->sorights--;
+    port_unref(p);
+    return name;
+}

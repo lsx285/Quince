@@ -1,0 +1,831 @@
+#include "file.h"
+#include <bcrypt.h>
+
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ntdll.lib")
+
+NTSYSAPI NTSTATUS NTAPI NtQueryDirectoryFile(HANDLE, HANDLE, PIO_APC_ROUTINE, void *, IO_STATUS_BLOCK *, void *, ULONG, ULONG, BOOLEAN, UNICODE_STRING *, BOOLEAN);
+NTSYSAPI NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PIO_APC_ROUTINE, void *, IO_STATUS_BLOCK *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG);
+NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG);
+
+enum { INFO_BASIC = 4, INFO_POSITION = 14, INFO_EOF = 20, INFO_ID_FULL_DIR = 38, INFO_DISPOSITION_EX = 64, INFO_RENAME_EX = 65, INFO_LX_STAT = 70, DIR_BUF = 65536, DEVICE = 0x1000005 };
+
+static struct {
+    File *f;
+    bool cloexec;
+} fds[FDS];
+static SRWLOCK table = SRWLOCK_INIT;
+static u32 mask = 022;
+char cwd[1024];
+
+static Ret ok(u64 v) { return (Ret){.v0 = v}; }
+static Ret fail(i32 e) { return (Ret){.err = e}; }
+
+File *file_get(i32 fd) { return fd >= 0 && fd < FDS ? fds[fd].f : nullptr; }
+
+static File *file_new(HANDLE h, u32 kind, u32 flags, const char *path)
+{
+    size_t n = strlen(path) + 1;
+    File *f = calloc(1, sizeof *f + n);
+    f->h = h;
+    f->kind = kind;
+    f->flags = flags;
+    memcpy(f->path, path, n);
+    return f;
+}
+
+static void file_put(File *f)
+{
+    if (_InterlockedDecrement(&f->refs)) return;
+    if (f->h) NtClose(f->h);
+    if (f->at) NtClose(f->at);
+    free(f->dir);
+    free(f);
+}
+
+i32 fd_add(File *f, bool cloexec, i32 from)
+{
+    AcquireSRWLockExclusive(&table);
+    i32 fd = from;
+    while (fd < FDS && fds[fd].f) fd++;
+    if (fd < FDS) {
+        _InterlockedIncrement(&f->refs);
+        fds[fd].f = f;
+        fds[fd].cloexec = cloexec;
+    }
+    ReleaseSRWLockExclusive(&table);
+    return fd < FDS ? fd : -1;
+}
+
+static i32 fd_close(i32 fd)
+{
+    AcquireSRWLockExclusive(&table);
+    File *f = file_get(fd);
+    if (f) fds[fd].f = nullptr;
+    ReleaseSRWLockExclusive(&table);
+    if (!f) return EBADF;
+    file_put(f);
+    return 0;
+}
+
+void files_init(void)
+{
+    static const DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    SetConsoleOutputCP(CP_UTF8);
+    for (u32 i = 0; i < 3; i++) {
+        HANDLE h = GetStdHandle(ids[i]), d = nullptr;
+        if (h) DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        DWORD type = d ? GetFileType(d) : FILE_TYPE_UNKNOWN, mode;
+        u32 kind = type == FILE_TYPE_PIPE ? F_PIPE : type == FILE_TYPE_DISK ? F_FILE : type == FILE_TYPE_CHAR && GetConsoleMode(d, &mode) ? F_TTY : F_NULL;
+        fd_add(file_new(d, kind, i ? 1 : 0, kind == F_TTY ? "dev/ttys000" : "dev/null"), false, (i32)i);
+    }
+}
+
+i32 path_at(i32 dir, const char *path, bool follow, char *real)
+{
+    char full[4096];
+    if (*path == '/') return vfs_real(path, follow, real, 1024);
+    if (!*path) return ENOENT;
+    const char *base = cwd;
+    if (dir != AT_FDCWD) {
+        File *f = file_get(dir);
+        if (!f) return EBADF;
+        if (f->kind != F_DIR) return ENOTDIR;
+        base = f->path;
+    }
+    if ((size_t)snprintf(full, sizeof full, "/%s/%s", base, path) >= sizeof full) return ENAMETOOLONG;
+    return vfs_real(full, follow, real, 1024);
+}
+
+static i64 unix_ns(i64 t) { return t ? (t - 116444736000000000) * 100 : 0; }
+static i64 nt_time(const i64 *ts) { return (ts[0] * 1000000000 + ts[1]) / 100 + 116444736000000000; }
+
+i32 stat_handle(HANDLE h, Stat *s)
+{
+    struct {
+        i64 id, birth, access, write, change, alloc, eof;
+        u32 attrs, tag, links, granted, lx, uid, gid, mode, major, minor;
+    } i;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtQueryInformationFile(h, &io, &i, sizeof i, INFO_LX_STAT);
+    if (st == STATUS_ACCESS_DENIED) {
+        HANDLE own = ReOpenFile(h, FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (own == INVALID_HANDLE_VALUE) return EACCES;
+        st = NtQueryInformationFile(own, &io, &i, sizeof i, INFO_LX_STAT);
+        CloseHandle(own);
+    }
+    if (st < 0) return nt_errno(st);
+    *s = (Stat){.ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
+    bool dir = i.attrs & FILE_ATTRIBUTE_DIRECTORY;
+    if (i.tag == 0xA000001D) s->mode = S_LNK | 0755;
+    else s->mode = i.lx & 4 ? i.mode : dir ? S_DIR | 0755 : S_REG | 0644;
+    if (dir) s->nlink = 2, s->size = 64;
+    return 0;
+}
+
+static u32 device_kind(const char *real)
+{
+    if (strncmp(real, "dev/", 4)) return ~0u;
+    real += 4;
+    if (!strcmp(real, "null")) return F_NULL;
+    if (!strcmp(real, "zero")) return F_ZERO;
+    if (!strcmp(real, "random") || !strcmp(real, "urandom")) return F_RANDOM;
+    if (!strcmp(real, "tty") || !strcmp(real, "ttys000") || !strcmp(real, "console")) return F_TTY;
+    return ~0u;
+}
+
+static void device_stat(u32 kind, Stat *s)
+{
+    static const u32 rdev[] = {[F_TTY] = 0x10000000, [F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000};
+    *s = (Stat){.ino = 300 + kind, .mode = 0020666, .nlink = 1};
+    if (kind == F_PIPE) s->mode = 0010600;
+    else if (kind == F_SOCKET) s->mode = 0140666;
+    else if (kind < countof(rdev)) s->rdev = rdev[kind];
+}
+
+static i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, follow, real);
+    if (err) return err;
+    u32 kind = device_kind(real);
+    if (kind != ~0u) {
+        device_stat(kind, s);
+        return 0;
+    }
+    HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    if (!h) return err;
+    err = stat_handle(h, s);
+    NtClose(h);
+    return err;
+}
+
+static i32 stat_file(File *f, Stat *s)
+{
+    if (f->kind == F_FILE || f->kind == F_DIR || f->kind == F_LINK) return stat_handle(f->h, s);
+    device_stat(f->kind, s);
+    return 0;
+}
+
+static void put_stat(const Stat *s, u64 to)
+{
+    struct {
+        i32 dev;
+        u16 mode, nlink;
+        u64 ino;
+        u32 uid, gid, rdev, pad;
+        i64 t[8];
+        i64 size, blocks;
+        i32 blksize;
+        u32 flags, gen, spare;
+        i64 qspare[2];
+    } o = {DEVICE, (u16)s->mode, (u16)s->nlink, s->ino, 501, 20, (u32)s->rdev, 0};
+    const i64 t[4] = {s->atime, s->mtime, s->ctime, s->btime};
+    for (u32 i = 0; i < 4; i++) o.t[i * 2] = t[i] / 1000000000, o.t[i * 2 + 1] = t[i] % 1000000000;
+    o.size = (i64)s->size;
+    o.blocks = (i64)(s->alloc + 511) / 512;
+    o.blksize = 4096;
+    memcpy((void *)to, &o, sizeof o);
+}
+
+static Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, !(flags & (O_NOFOLLOW | O_SYMLINK)), real);
+    if (err) return fail(err);
+    u32 acc = flags & O_ACCMODE, kind = device_kind(real);
+    if (!strncmp(real, "dev/fd/", 7)) {
+        File *f = file_get(atoi(real + 7));
+        return f ? ok((u64)fd_add(f, flags & O_CLOEXEC, 0)) : fail(EBADF);
+    }
+    File *f;
+    if (kind == F_TTY) {
+        HANDLE h = CreateFileW(acc ? L"CONOUT$" : L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return fail(ENXIO);
+        f = file_new(h, F_TTY, flags, real);
+    } else if (kind != ~0u) {
+        f = file_new(nullptr, kind, flags, real);
+    } else {
+        ACCESS_MASK access = FILE_READ_ATTRIBUTES | FILE_READ_EA;
+        if (!(flags & O_EVTONLY)) access |= acc == 1 ? 0 : GENERIC_READ;
+        if (acc) access |= (flags & O_APPEND ? FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES : GENERIC_WRITE) | DELETE;
+        u32 disp = flags & O_CREAT ? flags & O_EXCL ? FILE_CREATE : FILE_OPEN_IF : FILE_OPEN;
+        u32 opts = FILE_OPEN_REPARSE_POINT | (flags & O_CREAT ? FILE_NON_DIRECTORY_FILE : 0) | (flags & O_DIRECTORY ? FILE_DIRECTORY_FILE : 0);
+        HANDLE h = vfs_open_real(real, access, disp, opts, S_REG | (mode & 07777 & ~mask), &err);
+        if (!h && err == EACCES && !acc) h = vfs_open_real(real, FILE_GENERIC_READ, disp, opts, 0, &err);
+        if (!h) return fail(err);
+        if (flags & O_CREAT) vfs_forget(real);
+        Stat s;
+        if ((err = stat_handle(h, &s))) return NtClose(h), fail(err);
+        u32 type = s.mode & S_FMT;
+        if (type == S_LNK && !(flags & O_SYMLINK)) return NtClose(h), fail(ELOOP);
+        if (type == S_DIR && acc) return NtClose(h), fail(EISDIR);
+        if (flags & O_TRUNC && acc && type == S_REG && s.size) {
+            i64 zero = 0;
+            IO_STATUS_BLOCK io;
+            NTSTATUS st = NtSetInformationFile(h, &io, &zero, 8, INFO_EOF);
+            if (st < 0) return NtClose(h), fail(nt_errno(st));
+        }
+        f = file_new(h, type == S_DIR ? F_DIR : type == S_LNK ? F_LINK : F_FILE, flags & ~(O_CREAT | O_TRUNC | O_EXCL), real);
+    }
+    i32 fd = fd_add(f, flags & O_CLOEXEC, 0);
+    return fd < 0 ? fail(EMFILE) : ok((u64)fd);
+}
+
+static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    n = min(n, 1ull << 30);
+    switch (f->kind) {
+    case F_NULL: return ok(write ? n : 0);
+    case F_ZERO:
+        if (!write) memset(buf, 0, n);
+        return ok(n);
+    case F_RANDOM:
+        if (!write) BCryptGenRandom(nullptr, buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        return ok(n);
+    case F_DIR: return fail(EISDIR);
+    }
+    vm_touch(buf, n);
+    DWORD done = 0;
+    if (f->kind != F_FILE) {
+        BOOL r = write ? WriteFile(f->h, buf, (DWORD)n, &done, nullptr) : ReadFile(f->h, buf, (DWORD)n, &done, nullptr);
+        if (r || GetLastError() == ERROR_HANDLE_EOF || (!write && GetLastError() == ERROR_BROKEN_PIPE)) return ok(done);
+        return fail(write ? EPIPE : EIO);
+    }
+    HANDLE h = f->h;
+    LARGE_INTEGER off, *po = nullptr;
+    HANDLE ev = nullptr;
+    if (at) {
+        if (!f->at) {
+            HANDLE n2 = ReOpenFile(f->h, (f->flags & O_ACCMODE) == 1 ? GENERIC_WRITE : f->flags & O_ACCMODE ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
+            if (n2 == INVALID_HANDLE_VALUE) return fail(EIO);
+            if (_InterlockedCompareExchangePointer(&f->at, n2, nullptr)) CloseHandle(n2);
+        }
+        h = f->at;
+        off.QuadPart = *at;
+        po = &off;
+        ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else if (write && f->flags & O_APPEND) {
+        off.QuadPart = -1;
+        po = &off;
+    }
+    IO_STATUS_BLOCK io = {};
+    NTSTATUS st = write ? NtWriteFile(h, ev, nullptr, nullptr, &io, buf, (ULONG)n, po, nullptr) : NtReadFile(h, ev, nullptr, nullptr, &io, buf, (ULONG)n, po, nullptr);
+    if (st == STATUS_PENDING) {
+        WaitForSingleObject(ev, INFINITE);
+        st = io.Status;
+    }
+    if (ev) CloseHandle(ev);
+    if (st == STATUS_END_OF_FILE) return ok(0);
+    return st < 0 ? fail(st == STATUS_ACCESS_VIOLATION ? EFAULT : nt_errno(st)) : ok(io.Information);
+}
+
+static Ret rwv(i32 fd, const u64 *iov, u32 n, const i64 *at, bool write)
+{
+    u64 total = 0;
+    i64 off = at ? *at : 0;
+    for (u32 i = 0; i < n; i++) {
+        Ret r = rw(fd, (void *)iov[i * 2], iov[i * 2 + 1], at ? &off : nullptr, write);
+        if (r.err) return total ? ok(total) : r;
+        total += r.v0;
+        off += (i64)r.v0;
+        if (r.v0 < iov[i * 2 + 1]) break;
+    }
+    return ok(total);
+}
+
+static Ret seek(i32 fd, i64 off, u32 whence)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    if (f->kind == F_DIR) {
+        f->dir_pos = f->dir_len = 0;
+        f->dir_end = false;
+        f->cookie = 0;
+        return ok(0);
+    }
+    if (f->kind != F_FILE) return fail(ESPIPE);
+    i64 base = 0;
+    IO_STATUS_BLOCK io;
+    Stat s;
+    if (whence == 1) NtQueryInformationFile(f->h, &io, &base, 8, INFO_POSITION);
+    if (whence >= 2 && !stat_handle(f->h, &s)) base = (i64)s.size;
+    if (whence == 3) base = 0;
+    off += base;
+    if (off < 0) return fail(EINVAL);
+    NtSetInformationFile(f->h, &io, &off, 8, INFO_POSITION);
+    return ok((u64)off);
+}
+
+static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    if (f->kind != F_DIR) return fail(ENOTDIR);
+    if (!f->dir) f->dir = malloc(DIR_BUF);
+    u64 limit = size >= 1024 ? size - 4 : size, n = 0;
+    if (base) *base = f->cookie;
+    while (!f->dir_end) {
+        if (f->dir_pos >= f->dir_len) {
+            IO_STATUS_BLOCK io;
+            NTSTATUS st = NtQueryDirectoryFile(f->h, nullptr, nullptr, nullptr, &io, f->dir, DIR_BUF, INFO_ID_FULL_DIR, FALSE, nullptr, !f->cookie);
+            if (st < 0) {
+                f->dir_end = true;
+                break;
+            }
+            f->dir_pos = 0;
+            f->dir_len = (u32)io.Information;
+        }
+        const u8 *e = f->dir + f->dir_pos;
+        char name[800];
+        u32 len = from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name), rec = (21 + len + 1 + 7) & ~7u;
+        if (n + rec > limit) break;
+        u8 *d = (u8 *)buf + n;
+        u32 attrs = rd32(e + 56), tag = rd32(e + 64);
+        u64 ino = rd64(e + 72);
+        memset(d, 0, rec);
+        f->cookie++;
+        memcpy(d, &ino, 8);
+        memcpy(d + 8, &f->cookie, 8);
+        memcpy(d + 16, &(u16){(u16)rec}, 2);
+        memcpy(d + 18, &(u16){(u16)len}, 2);
+        d[20] = attrs & FILE_ATTRIBUTE_REPARSE_POINT && tag == 0xA000001D ? 10 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8;
+        memcpy(d + 21, name, len);
+        n += rec;
+        u32 next = rd32(e);
+        f->dir_pos = next ? f->dir_pos + next : f->dir_len;
+    }
+    if (size >= 1024) *(u32 *)(buf + size - 4) = f->dir_end;
+    return ok(n);
+}
+
+static Ret remove_path(i32 dir, const char *path, bool is_dir)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, false, real);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(real, DELETE | FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    if (!h) return fail(err);
+    Stat s;
+    stat_handle(h, &s);
+    if (is_dir != ((s.mode & S_FMT) == S_DIR)) return NtClose(h), fail(is_dir ? ENOTDIR : EPERM);
+    ULONG how = 0x13;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &how, 4, INFO_DISPOSITION_EX);
+    NtClose(h);
+    vfs_forget(real);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret move_path(i32 d1, const char *from, i32 d2, const char *to, u32 flags)
+{
+    char a[1024], b[1024];
+    i32 err = path_at(d1, from, false, a);
+    if (!err) err = path_at(d2, to, false, b);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(a, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    if (!h) return fail(err);
+    struct {
+        ULONG flags;
+        HANDLE root;
+        ULONG len;
+        wchar_t name[2048];
+    } i = {.flags = flags & 4 ? 0x42 : 0x43};
+    i.root = vfs_handle();
+    i32 w = to_wide(b, (u32)strlen(b), i.name, countof(i.name));
+    if (w < 0) return NtClose(h), fail(EILSEQ);
+    i.len = (ULONG)w * 2;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &i, sizeof i, INFO_RENAME_EX);
+    NtClose(h);
+    vfs_forget_all();
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret make_dir(i32 dir, const char *path, u32 mode)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, true, real);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE, S_DIR | (mode & 07777 & ~mask), &err);
+    if (!h) return fail(err);
+    NtClose(h);
+    vfs_forget(real);
+    return ok(0);
+}
+
+static Ret make_link(const char *target, i32 dir, const char *path)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, false, real);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(real, GENERIC_WRITE | DELETE, FILE_CREATE, FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE, 0, &err);
+    if (!h) return fail(err);
+    u32 n = (u32)strlen(target);
+    u8 buf[2100];
+    if (n > 2048) return NtClose(h), fail(ENAMETOOLONG);
+    u32 tag = 0xA000001D, version = 2;
+    u16 len = (u16)(n + 4);
+    memset(buf, 0, 12);
+    memcpy(buf, &tag, 4);
+    memcpy(buf + 4, &len, 2);
+    memcpy(buf + 8, &version, 4);
+    memcpy(buf + 12, target, n);
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtFsControlFile(h, nullptr, nullptr, nullptr, &io, 0x900A4, buf, n + 12, nullptr, 0);
+    NtClose(h);
+    vfs_forget(real);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret hard_link(i32 d1, const char *from, i32 d2, const char *to, bool follow)
+{
+    char a[1024], b[1024];
+    i32 err = path_at(d1, from, follow, a);
+    if (!err) err = path_at(d2, to, false, b);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(a, FILE_WRITE_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    if (!h) return fail(err);
+    struct {
+        ULONG replace;
+        HANDLE root;
+        ULONG len;
+        wchar_t name[2048];
+    } i = {.root = vfs_handle()};
+    i.len = (ULONG)to_wide(b, (u32)strlen(b), i.name, countof(i.name)) * 2;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &i, sizeof i, 11);
+    NtClose(h);
+    vfs_forget(b);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret set_mode(HANDLE h, u32 mode)
+{
+    Stat s;
+    i32 err = stat_handle(h, &s);
+    if (err) return fail(err);
+    u32 v = (s.mode & S_FMT) | (mode & 07777);
+    NTSTATUS st = set_lxmod(h, v);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret set_times(HANDLE h, const i64 *t)
+{
+    struct {
+        i64 birth, access, write, change;
+        ULONG attrs;
+    } b = {};
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    i64 n = (i64)((u64)now.dwHighDateTime << 32 | now.dwLowDateTime);
+    b.access = t ? nt_time(t) : n;
+    b.write = t ? nt_time(t + 2) : n;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &b, sizeof b, INFO_BASIC);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret on_path(i32 dir, const char *path, bool follow, ACCESS_MASK access, Ret (*fn)(HANDLE, const void *), const void *arg)
+{
+    char real[1024];
+    i32 err = path_at(dir, path, follow, real);
+    if (err) return fail(err);
+    HANDLE h = vfs_open_real(real, access, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    if (!h) return fail(err);
+    Ret r = fn(h, arg);
+    NtClose(h);
+    return r;
+}
+
+static Ret mode_fn(HANDLE h, const void *p) { return set_mode(h, *(const u32 *)p); }
+static Ret times_fn(HANDLE h, const void *p) { return set_times(h, p); }
+
+static Ret truncate_handle(HANDLE h, const void *p)
+{
+    i64 size = *(const i64 *)p;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &size, 8, INFO_EOF);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret control(i32 fd, u32 cmd, u64 arg)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    switch (cmd) {
+    case 0: case 67: {
+        i32 n = fd_add(f, cmd == 67, (i32)arg);
+        return n < 0 ? fail(EMFILE) : ok((u64)n);
+    }
+    case 1: return ok(fds[fd].cloexec);
+    case 2: fds[fd].cloexec = arg & 1; return ok(0);
+    case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
+    case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
+    case 7: *(u16 *)(arg + 20) = 2; return ok(0);
+    case 8: case 9: case 10: case 42: case 44: case 45: case 48: case 51: case 62: case 73: case 85: case 90: case 91: case 92: case 99: case 104: return ok(0);
+    case 50: case 102: snprintf((char *)arg, 1024, "/%s", f->path); return ok(0);
+    case 59: case 61: case 83: case 97: *(u64 *)arg = ~0ull; return ok(0);
+    case 98: return ok(0);
+    case 63: return ok(0);
+    }
+    tracef("fcntl %u\n", cmd);
+    return fail(EINVAL);
+}
+
+static Ret ioctl(i32 fd, u32 cmd, u64 arg)
+{
+    File *f = file_get(fd);
+    if (!f) return fail(EBADF);
+    if (f->kind != F_TTY && cmd != 0x8004667E && cmd != 0x20006601 && cmd != 0x20006602) return fail(ENOTTY);
+    switch (cmd) {
+    case 0x40087468: {
+        CONSOLE_SCREEN_BUFFER_INFO i;
+        u16 w[4] = {25, 80};
+        if (GetConsoleScreenBufferInfo(f->h, &i)) w[0] = (u16)(i.srWindow.Bottom - i.srWindow.Top + 1), w[1] = (u16)(i.srWindow.Right - i.srWindow.Left + 1);
+        memcpy((void *)arg, w, 8);
+        return ok(0);
+    }
+    case 0x40487413: {
+        u64 t[9] = {0x2B02, 3, 0x4B00, 0x5CB, 0x7F17150304000400ull, 0, 0, 38400, 38400};
+        memcpy((void *)arg, t, 72);
+        return ok(0);
+    }
+    case 0x80487414: case 0x80487415: case 0x80487416: case 0x20006601: case 0x20006602: return ok(0);
+    case 0x8004667E: f->flags = *(u32 *)arg ? f->flags | O_NONBLOCK : f->flags & ~O_NONBLOCK; return ok(0);
+    case 0x40047477: *(u32 *)arg = task->pid; return ok(0);
+    case 0x80047476: return ok(0);
+    }
+    return fail(ENOTTY);
+}
+
+static Ret attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 buf, u64 size, u32 opts)
+{
+    Stat s;
+    char real[1024];
+    i32 err;
+    if (path) {
+        bool follow = !(opts & 1);
+        err = stat_path(dir, path, follow, &s);
+        if (!err) err = path_at(dir, path, follow, real);
+    } else {
+        File *f = file_get(fd);
+        if (!f) return fail(EBADF);
+        err = stat_file(f, &s);
+        strcpy(real, f->path);
+    }
+    if (err) return fail(err);
+    u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], type = s.mode & S_FMT;
+    u8 tmp[4096], *p = tmp + 4, *refs[2] = {};
+#define PUT(T, v) do { T x_ = (v); memcpy(p, &x_, sizeof x_); p += sizeof x_; } while (0)
+    if (common & 0x80000000) {
+        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, 0};
+        memcpy(p, got, 20), p += 20;
+    }
+    if (common & 1) refs[0] = p, p += 8;
+    if (common & 2) PUT(u32, DEVICE);
+    if (common & 4) PUT(u64, DEVICE | 26ull << 32);
+    if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
+    if (common & 0x10) PUT(u32, 24);
+    if (common & 0x20) PUT(u64, s.ino);
+    if (common & 0x40) PUT(u64, s.ino);
+    if (common & 0x80) PUT(u64, 2);
+    if (common & 0x100) PUT(u32, 0x7E);
+    const i64 t[4] = {s.btime, s.mtime, s.ctime, s.atime};
+    for (u32 i = 0; i < 4; i++)
+        if (common & 0x200 << i) {
+            PUT(i64, t[i] / 1000000000);
+            PUT(i64, t[i] % 1000000000);
+        }
+    if (common & 0x2000) memset(p, 0, 16), p += 16;
+    if (common & 0x4000) memset(p, 0, 32), p += 32;
+    if (common & 0x8000) PUT(u32, 501);
+    if (common & 0x10000) PUT(u32, 20);
+    if (common & 0x20000) PUT(u32, s.mode);
+    if (common & 0x40000) PUT(u32, 0);
+    if (common & 0x80000) PUT(u32, 0);
+    if (common & 0x200000) PUT(u32, 7);
+    if (common & 0x2000000) PUT(u64, s.ino);
+    if (common & 0x4000000) PUT(u64, 2);
+    if (common & 0x8000000) refs[1] = p, p += 8;
+    if (common & 0x10000000) {
+        PUT(i64, s.btime / 1000000000);
+        PUT(i64, s.btime % 1000000000);
+    }
+    if (common & 0x40000000) PUT(u32, 0);
+    if (vol) {
+        static const u64 cap[4] = {0x3FFFFF00000000, 0, 0x3FFFFF00000000, 0};
+        if (vol & 1u << 31) vol &= ~(1u << 31);
+        if (vol & 4) PUT(u64, 1ull << 40);
+        if (vol & 8) PUT(u64, 1ull << 39);
+        if (vol & 0x10) PUT(u64, 1ull << 39);
+        if (vol & 0x20000) memcpy(p, cap, 32), p += 32;
+        if (vol & 0x40000) memset(p, 0, 16), p += 16;
+    }
+    if (type == S_DIR) {
+        if (dirs & 1) PUT(u32, s.nlink);
+        if (dirs & 2) PUT(u32, 1);
+        if (dirs & 4) PUT(u32, 0);
+    } else {
+        if (files & 1) PUT(u32, s.nlink);
+        if (files & 2) PUT(u64, s.size);
+        if (files & 4) PUT(u64, s.alloc);
+        if (files & 8) PUT(u32, 4096);
+        if (files & 0x20) PUT(u32, 0);
+        if (files & 0x200) PUT(u64, s.size);
+        if (files & 0x400) PUT(u64, s.alloc);
+        if (files & 0x1000) PUT(u64, 0);
+        if (files & 0x2000) PUT(u64, 0);
+    }
+    const char *leaf = strrchr(real, '/');
+    char full[1040];
+    snprintf(full, sizeof full, "/%s", real);
+    const char *names[2] = {*real ? leaf ? leaf + 1 : real : "Macintosh HD", full};
+    for (u32 i = 0; i < 2; i++) {
+        if (!refs[i]) continue;
+        u32 n = (u32)strlen(names[i]) + 1, ref[2] = {(u32)(p - refs[i]), n};
+        memcpy(refs[i], ref, 8);
+        memcpy(p, names[i], n);
+        memset(p + n, 0, 4);
+        p += (n + 3) & ~3u;
+    }
+    u32 total = (u32)(p - tmp);
+    memcpy(tmp, &total, 4);
+    memcpy((void *)buf, tmp, min(size, (u64)total));
+    return ok(0);
+}
+
+static void put_statfs(u64 to)
+{
+    ULARGE_INTEGER avail, total, free_;
+    wchar_t dir[MAX_PATH];
+    vfs_root(dir);
+    GetDiskFreeSpaceExW(dir, &avail, &total, &free_);
+    u8 *b = (u8 *)to;
+    memset(b, 0, 2168);
+    u32 head[2] = {4096, 1 << 20}, tail[6] = {DEVICE, 26, 0, 26, 0x4000 | 0x1000, 1};
+    u64 n[5] = {total.QuadPart / 4096, free_.QuadPart / 4096, avail.QuadPart / 4096, 1ull << 32, 1ull << 32};
+    memcpy(b, head, 8);
+    memcpy(b + 8, n, 40);
+    memcpy(b + 48, tail, 24);
+    strcpy((char *)b + 72, "apfs");
+    strcpy((char *)b + 88, "/");
+    strcpy((char *)b + 1112, "/dev/disk1s1");
+}
+
+static Ret dup_to(i32 from, i32 to)
+{
+    File *f = file_get(from);
+    if (!f || to < 0 || to >= FDS) return fail(EBADF);
+    if (from == to) return ok((u64)to);
+    AcquireSRWLockExclusive(&table);
+    File *old = fds[to].f;
+    _InterlockedIncrement(&f->refs);
+    fds[to].f = f;
+    fds[to].cloexec = false;
+    ReleaseSRWLockExclusive(&table);
+    if (old) file_put(old);
+    return ok((u64)to);
+}
+
+static Ret make_pipe(void)
+{
+    HANDLE r, w;
+    if (!CreatePipe(&r, &w, nullptr, 65536)) return fail(EMFILE);
+    i32 a = fd_add(file_new(r, F_PIPE, 0, ""), false, 0), b = fd_add(file_new(w, F_PIPE, 1, ""), false, 0);
+    return (Ret){.v0 = (u64)a, .v1 = (u64)b};
+}
+
+static Ret change_dir(const char *path)
+{
+    char real[1024];
+    Stat s;
+    i32 err = stat_path(AT_FDCWD, path, true, &s);
+    if (err) return fail(err);
+    if ((s.mode & S_FMT) != S_DIR) return fail(ENOTDIR);
+    path_at(AT_FDCWD, path, true, real);
+    strcpy(cwd, real);
+    return ok(0);
+}
+
+static Ret stat_to(i32 err, const Stat *s, u64 to)
+{
+    if (err) return fail(err);
+    put_stat(s, to);
+    return ok(0);
+}
+
+static Ret access_path(i32 dir, const char *path, u32 want)
+{
+    Stat s;
+    i32 err = stat_path(dir, path, true, &s);
+    if (err) return fail(err);
+    return want & 1 && !(s.mode & 0111) ? fail(EACCES) : ok(0);
+}
+
+static Ret read_link(i32 dir, const char *path, char *buf, u64 size)
+{
+    char real[1024], full[1040];
+    i32 err = path_at(dir, path, false, real);
+    if (err) return fail(err);
+    snprintf(full, sizeof full, "/%s", real);
+    i32 n = vfs_readlink(full, buf, (u32)size);
+    return n < 0 ? fail(-n) : ok((u64)n);
+}
+
+Ret file_call(u32 n, const u64 *a, bool *known)
+{
+    i32 fd = (i32)a[0];
+    const char *p0 = (const char *)a[0], *p1 = (const char *)a[1];
+    File *f;
+    Stat s;
+    u32 mode;
+    switch (n) {
+    case 3: case 396: return rw(fd, (void *)a[1], a[2], nullptr, false);
+    case 4: case 397: return rw(fd, (void *)a[1], a[2], nullptr, true);
+    case 153: case 414: return rw(fd, (void *)a[1], a[2], (const i64 *)&a[3], false);
+    case 154: case 415: return rw(fd, (void *)a[1], a[2], (const i64 *)&a[3], true);
+    case 120: case 411: return rwv(fd, (const u64 *)a[1], (u32)a[2], nullptr, false);
+    case 121: case 412: return rwv(fd, (const u64 *)a[1], (u32)a[2], nullptr, true);
+    case 540: return rwv(fd, (const u64 *)a[1], (u32)a[2], (const i64 *)&a[3], false);
+    case 541: return rwv(fd, (const u64 *)a[1], (u32)a[2], (const i64 *)&a[3], true);
+    case 5: case 398: return do_open(AT_FDCWD, p0, (u32)a[1], (u32)a[2]);
+    case 463: case 464: return do_open(fd, p1, (u32)a[2], (u32)a[3]);
+    case 216: return do_open(AT_FDCWD, p0, (u32)a[1], (u32)a[4]);
+    case 6: case 399: {
+        i32 err = fd_close(fd);
+        return err ? fail(err) : ok(0);
+    }
+    case 9: return hard_link(AT_FDCWD, p0, AT_FDCWD, p1, true);
+    case 471: return hard_link(fd, p1, (i32)a[2], (const char *)a[3], a[4] & 0x40);
+    case 10: return remove_path(AT_FDCWD, p0, false);
+    case 137: return remove_path(AT_FDCWD, p0, true);
+    case 472: return remove_path(fd, p1, a[2] & 0x80);
+    case 12: return change_dir(p0);
+    case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(cwd, f->path); return ok(0);
+    case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
+    case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & 0x20), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
+    case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);
+    case 16: case 34: case 35: case 123: case 364: case 468: return ok(0);
+    case 33: return access_path(AT_FDCWD, p0, (u32)a[1]);
+    case 466: return access_path(fd, p1, (u32)a[2]);
+    case 41: return (f = file_get(fd)) ? ok((u64)fd_add(f, false, 0)) : fail(EBADF);
+    case 90: return dup_to(fd, (i32)a[1]);
+    case 42: return make_pipe();
+    case 54: return ioctl(fd, (u32)a[1], a[2]);
+    case 57: return make_link(p0, AT_FDCWD, p1);
+    case 474: return make_link(p0, (i32)a[1], (const char *)a[2]);
+    case 58: return read_link(AT_FDCWD, p0, (char *)a[1], a[2]);
+    case 473: return read_link(fd, p1, (char *)a[2], a[3]);
+    case 60: mode = mask; mask = (u32)a[0] & 0777; return ok(mode);
+    case 92: case 406: return control(fd, (u32)a[1], a[2]);
+    case 95: case 408: case 187: return file_get(fd) ? ok(0) : fail(EBADF);
+    case 131: return ok(0);
+    case 128: return move_path(AT_FDCWD, p0, AT_FDCWD, p1, 0);
+    case 465: return move_path(fd, p1, (i32)a[2], (const char *)a[3], 0);
+    case 488: return move_path(fd, p1, (i32)a[2], (const char *)a[3], (u32)a[4]);
+    case 136: return make_dir(AT_FDCWD, p0, (u32)a[1]);
+    case 475: return make_dir(fd, p1, (u32)a[2]);
+    case 138: case 139: {
+        i64 t[4], *tv = (i64 *)a[1];
+        if (tv) t[0] = tv[0], t[1] = (i32)tv[1] * 1000, t[2] = tv[2], t[3] = (i32)tv[3] * 1000;
+        if (n == 138) return on_path(AT_FDCWD, p0, true, FILE_WRITE_ATTRIBUTES, times_fn, tv ? t : nullptr);
+        return (f = file_get(fd)) ? set_times(f->h, tv ? t : nullptr) : fail(EBADF);
+    }
+    case 199: return seek(fd, (i64)a[1], (u32)a[2]);
+    case 200: return on_path(AT_FDCWD, p0, true, GENERIC_WRITE, truncate_handle, &a[1]);
+    case 201: return (f = file_get(fd)) ? truncate_handle(f->h, &a[1]) : fail(EBADF);
+    case 220: return attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
+    case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
+    case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
+    case 221: case 229: case 524: return ok(0);
+    case 234: case 235: return fail(ENOATTR);
+    case 236: case 237: return ok(0);
+    case 238: case 239: return fail(ENOATTR);
+    case 240: case 241: return ok(0);
+    case 338: case 341: return stat_to(stat_path(AT_FDCWD, p0, true, &s), &s, a[1]);
+    case 340: case 342: return stat_to(stat_path(AT_FDCWD, p0, false, &s), &s, a[1]);
+    case 339: case 343: return (f = file_get(fd)) ? stat_to(stat_file(f, &s), &s, a[1]) : fail(EBADF);
+    case 469: case 470: return stat_to(stat_path(fd, p1, !(a[3] & 0x20), &s), &s, a[2]);
+    case 344: return read_dir(fd, a[1], a[2], (u64 *)a[3]);
+    case 345: case 346:
+        if (n == 345 && stat_path(AT_FDCWD, p0, true, &s)) return fail(ENOENT);
+        put_statfs(a[1]);
+        return ok(0);
+    case 347:
+        if (a[0] && a[1] >= 2168) put_statfs(a[0]);
+        return ok(1);
+    }
+    *known = false;
+    return fail(ENOSYS);
+}
+
+Ret file_random(u64 buf, u64 n)
+{
+    vm_touch((void *)buf, n);
+    return BCryptGenRandom(nullptr, (u8 *)buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ? fail(EIO) : ok(0);
+}
