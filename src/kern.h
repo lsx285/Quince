@@ -172,7 +172,8 @@ typedef struct {
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
     bool stopping;
-    Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[8];
+    Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[16];
+    struct Memory *hid_memory;
     u32 next_pid, next_coalition, directory;
     FileLock *file_locks;
     char boot_id[37];

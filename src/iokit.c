@@ -3,17 +3,30 @@
 enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7 };
 enum : u32 { DICTIONARY = 1, ARRAY, SET, NUMBER, SYMBOL = 8, CHARS, DATA, FLAG, END = 0x80000000 };
 enum { RECURSIVE = 1, PARENTS = 2 };
-enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, NODES };
+enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, HID, NODES };
 
-typedef struct {
+typedef struct Property {
     const char *name;
     u32 type, size;
     const char *text;
     u64 number;
+    const struct Property *item;
 } Property;
 
 #define STR(name, s) {name, CHARS, sizeof s - 1, s}
 #define BYTES(name, s) {name, DATA, sizeof s, s}
+#define WORD(name, v) {name, NUMBER, 32, .number = (v)}
+#define LONG(name, v) {name, NUMBER, 64, .number = (v)}
+#define DICT(name, items) {name, DICTIONARY, countof(items), .item = (items)}
+
+static const Property HID_INPUT[] = {
+    LONG("HIDClickTime", 500000000), {"HIDClickSpace", ARRAY, 2, .number = 5}, LONG("HIDKeyRepeat", 83333333), LONG("HIDInitialKeyRepeat", 500000000),
+    LONG("HIDPointerAcceleration", 45056), LONG("HIDMouseAcceleration", 45056), LONG("HIDTrackpadAcceleration", 45056), LONG("HIDScrollAcceleration", 20480),
+    LONG("HIDMouseScrollAcceleration", 20480), LONG("HIDTrackpadScrollAcceleration", 20480), LONG("HIDWaitCursorFrameInterval", 16666667), WORD("HIDPointerButtonMode", 2),
+    WORD("HIDScrollZoomModifierMask", 0x40000), WORD("HIDFKeyMode", 0), WORD("HIDF12EjectDelay", 250), WORD("HIDSlowKeysDelay", 0),
+    WORD("HIDStickyKeysDisabled", 0), WORD("HIDStickyKeysOn", 0), WORD("HIDStickyKeysShiftToggles", 0), WORD("HIDMouseKeysOn", 0),
+    WORD("HIDMouseKeysOptionToggles", 0), LONG("HIDAutoDimThreshold", 300000000000), {"HIDKeyboardModifierMappingPairs", ARRAY, 0},
+};
 
 static const struct {
     const char *name, *classes;
@@ -31,14 +44,16 @@ static const struct {
         BYTES("target-type", "J274"),
     }},
     [POWER] = {"IOPMrootDomain", "IOPMrootDomain:IOService:IORegistryEntry:OSObject", PLATFORM, false, {
-        {"System Capabilities", NUMBER, 64, .number = 15},
+        LONG("System Capabilities", 15),
         {"IOSleepSupported", FLAG, 1},
     }},
-    [RESOURCES] = {"IOResources", "IOResources:IOService:IORegistryEntry:OSObject", PLATFORM},
+    [RESOURCES] = {"IOResources", "IOResources:IOService:IORegistryEntry:OSObject", ROOT},
     [CHOSEN] = {"chosen", "IOService:IORegistryEntry:OSObject", PLATFORM, true},
     [OPTIONS] = {"options", "IODTNVRAM:IOService:IORegistryEntry:OSObject", PLATFORM, true},
     [SURFACE] = {"IOSurfaceRoot", "IOSurfaceRoot:IOService:IORegistryEntry:OSObject", RESOURCES},
+    [HID] = {"IOHIDSystem", "IOHIDSystem:IOService:IORegistryEntry:OSObject", RESOURCES, false, {DICT("HIDParameters", HID_INPUT)}},
 };
+static_assert(NODES <= countof(K->io_node));
 
 typedef struct {
     u32 n, at;
@@ -174,6 +189,17 @@ static u8 *add(u8 *p, u32 type, const void *data, u32 n, u32 end)
 
 static u8 *add_value(u8 *p, const Property *v, u32 end)
 {
+    if (v->type == DICTIONARY || v->type == ARRAY) {
+        u32 n = v->size, head = v->type << 24 | n | end;
+        memcpy(p, &head, 4);
+        p += 4;
+        for (u32 i = 0; i < n; i++) {
+            const Property number = LONG(nullptr, v->number), *item = v->type == ARRAY ? &number : &v->item[i];
+            if (item->name) p = add(p, SYMBOL, item->name, (u32)strlen(item->name) + 1, 0);
+            p = add_value(p, item, i == n - 1 ? END : 0);
+        }
+        return p;
+    }
     if (v->type == CHARS || v->type == DATA) return add(p, v->type, v->text, v->size, end);
     u32 key = v->type << 24 | v->size | end;
     memcpy(p, &key, 4);
@@ -264,7 +290,7 @@ static u32 main_call(Call *c, u32 id)
 
 static u32 entry_call(Call *c, u32 node, u32 id)
 {
-    u8 buf[2048] = {0xD3}, *p = buf + 4;
+    u8 buf[4096] = {0xD3}, *p = buf + 4;
     u32 off = 0;
     const char *classes = NODE[node].classes, *plane, *name;
     Iterator it;
@@ -281,7 +307,7 @@ static u32 entry_call(Call *c, u32 node, u32 id)
         if (!v) return NOT_FOUND;
         const void *from = v->type == NUMBER ? (const void *)&v->number : v->text;
         u32 n = v->type == NUMBER ? v->size / 8 : v->type == CHARS ? v->size + 1 : v->size;
-        if (v->type == FLAG) return BAD_ARGUMENT;
+        if (v->type != NUMBER && v->type != CHARS && v->type != DATA) return BAD_ARGUMENT;
         if (n > arg32(c, off)) return (u32)0xE00002DB;
         put32(c, n);
         put(c, from, n);
@@ -323,14 +349,7 @@ static u32 entry_call(Call *c, u32 node, u32 id)
     case 2878: case 2888: {
         u32 n = 0;
         while (n < countof(NODE[node].property) && NODE[node].property[n].name) n++;
-        u32 key = DICTIONARY << 24 | n | END;
-        memcpy(p, &key, 4);
-        p += 4;
-        for (u32 i = 0; i < n; i++) {
-            const Property *v = &NODE[node].property[i];
-            p = add(p, SYMBOL, v->name, (u32)strlen(v->name) + 1, 0);
-            p = add_value(p, v, i == n - 1 ? END : 0);
-        }
+        p = add_value(p, &(Property){.type = DICTIONARY, .size = n, .item = NODE[node].property}, END);
         return id == 2888 ? reply(c, buf, p, arg64(c, 0), arg64(c, 8), true) : reply(c, buf, p, 0, 0, false);
     }
     case 2879: case 2889: {
@@ -366,6 +385,31 @@ static u32 iterator_call(Call *c, Iterator *it, u32 id)
     return MIG_BAD_ID;
 }
 
+static u32 map_hid(Call *c)
+{
+    constexpr u32 SIZE = 0x8000;
+    u64 at = arg64(c, 4);
+    if (!K->hid_memory) K->hid_memory = memory_new(0, SIZE);
+    u32 err = map_memory(&at, SIZE, arg32(c, 20) & 1, 3, K->hid_memory, 0, false);
+    if (err) return err;
+    const u32 offsets[] = {16, 0x4000};
+    memcpy((void *)at, offsets, sizeof offsets);
+    put64(c, at), put64(c, SIZE);
+    return 0;
+}
+
+static u32 hid_call(Call *c, u32 id)
+{
+    enum { MEMORY = 2863, METHOD = 2865, NOTIFY = 2867 };
+    if (id == MEMORY) return map_hid(c);
+    if (id == METHOD) {
+        tracef("[%u] IOHIDSystem method %u (%llu, %llu)\n", task->pid, arg32(c, 0), arg64(c, 8), arg64(c, 16));
+        put32(c, 0), put32(c, 0), put64(c, 0);
+        return 0;
+    }
+    return id == NOTIFY ? 0 : MIG_BAD_ID;
+}
+
 void iterator_free(Port *p) { kfree((void *)p->object, sizeof(Iterator)); }
 
 u32 iokit_call(Call *c, Port *p, u32 id)
@@ -374,6 +418,11 @@ u32 iokit_call(Call *c, Port *p, u32 id)
     if (p->kind == PORT_IOENTRY) return entry_call(c, (u32)p->object, id);
     if (p->kind == PORT_IOITER) return iterator_call(c, (Iterator *)p->object, id);
     if (id == 2816) return 0;
+    if (id == 2817 && p->kind == PORT_IOCONNECT) {
+        put_port(c, node_port((u32)p->object));
+        return 0;
+    }
+    if (p->kind == PORT_IOCONNECT && p->object == HID) return hid_call(c, id);
     if (id == 2865 && p->kind == PORT_SURFACES) return surface_call(c, p);
     if (id == 2865) tracef("[%u] IOKit %s method %u\n", task->pid, NODE[p->object].name, arg32(c, 0));
     return id == 2865 ? UNSUPPORTED : MIG_BAD_ID;
