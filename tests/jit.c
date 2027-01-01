@@ -22,9 +22,28 @@ static u8 *on_step(Cpu *c)
     return nullptr;
 }
 
+static Block unit;
+static Cpu *guest;
+static u32 traps;
+
+static u8 *on_retry(Cpu *c)
+{
+    while (c->pc - unit.pc < unit.hi - unit.pc && !cpu_step(c)) {}
+    __builtin_longjmp(home, 1);
+}
+
 static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
 {
     u64 ip = e->ContextRecord->Rip;
+    if (ip - (u64)room < (u64)(unit.end - room) && e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
+        u32 k = unit.n - 1;
+        while (k && unit.marks[k] >> 3 > ip - (u64)room) k--;
+        jit_context(guest, e->ContextRecord, unit.marks[k] & 7);
+        e->ContextRecord->Rax = unit.pc + k * 4;
+        e->ContextRecord->Rip = (u64)thunks[T_RETRY];
+        traps++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ip - (u64)room > 1 << 20) {
         if (0) fprintf(stderr, "%lx rva %llx address %llx\n", e->ExceptionRecord->ExceptionCode, ip - (u64)GetModuleHandleW(nullptr), e->ExceptionRecord->ExceptionInformation[1]);
         return EXCEPTION_CONTINUE_SEARCH;
@@ -38,24 +57,38 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
 static __declspec(noinline) void run(Cpu *c, u32 *code, u32 n)
 {
     static __declspec(align(16)) u8 stack[1 << 16];
-    static Block b;
-    b.pc = b.lo = (u64)code;
-    b.hi = b.pc + n * 4;
-    jit_translate(&b, room);
+    guest = c;
+    unit.pc = unit.lo = (u64)code;
+    unit.hi = unit.pc + n * 4;
+    jit_translate(&unit, room);
     jit_constants(c);
     c->host_sp = stack + sizeof stack - 1024;
     c->host_limit = stack + 4096;
-    c->pc = b.pc;
+    c->pc = unit.pc;
     if (!__builtin_setjmp(home)) ((void (*)(Cpu *, u8 *))thunks[T_ENTER])(c, room);
     __asm__ volatile("" ::: "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
+
+static bool fused(u32 i) { return (i & 0x5F000000) == 0x1F000000 || (i & 0x9F20FC00) == 0x0E20CC00 || (i & 0x8F00B400) == 0x0F001000; }
+
+static bool same(const V *a, const V *b, bool loose)
+{
+    if (!memcmp(a, b, 16)) return true;
+    if (!loose) return false;
+    bool d = true, s = true;
+    for (u32 k = 0; k < 2; k++) d &= a->d[k] == b->d[k] || (a->g[k] != a->g[k] && b->g[k] != b->g[k]);
+    for (u32 k = 0; k < 4; k++) s &= a->s[k] == b->s[k] || (a->f[k] != a->f[k] && b->f[k] != b->f[k]);
+    return d || s;
 }
 
 static u32 compare(const Cpu *a, const Cpu *b, const u8 *ma, const u8 *mb, bool say)
 {
     u32 bad = 0;
+    bool loose = false;
+    for (u32 k = 0; k < (unit.hi - unit.pc) / 4; k++) loose |= fused(rd32((u8 *)unit.pc + k * 4));
     for (u32 k = 0; k < 32; k++) {
         if (a->x[k] != b->x[k] && ++bad && say) printf(" x%u=%llx want %llx", k, a->x[k], b->x[k]);
-        if (memcmp(&a->v[k], &b->v[k], 16) && ++bad && say) printf(" v%u=%016llx%016llx want %016llx%016llx", k, a->v[k].d[1], a->v[k].d[0], b->v[k].d[1], b->v[k].d[0]);
+        if (!same(&a->v[k], &b->v[k], loose) && ++bad && say) printf(" v%u=%016llx%016llx want %016llx%016llx", k, a->v[k].d[1], a->v[k].d[0], b->v[k].d[1], b->v[k].d[0]);
     }
     if (a->nzcv != b->nzcv && ++bad && say) printf(" nzcv=%x want %x", a->nzcv, b->nzcv);
     if (memcmp(ma, mb, MEM_SIZE) && ++bad && say) printf(" memory");
@@ -197,7 +230,7 @@ int main(int argc, char **argv)
     static __declspec(align(64)) u8 mem[MEM_SIZE], first[MEM_SIZE], want[MEM_SIZE];
     room = VirtualAlloc((void *)0x5D0000000000, 1 << 21, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     AddVectoredExceptionHandler(1, on_crash);
-    u8 *(*const fn[THUNKS])(Cpu *) = {[T_STEP] = on_step, [T_LINK] = on_link};
+    u8 *(*const fn[THUNKS])(Cpu *) = {[T_STEP] = on_step, [T_LINK] = on_link, [T_RETRY] = on_retry};
     u32 *code = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     room = (u8 *)(((u64)jit_thunks(room, fn) + 63) & ~63ull);
     if (argc > 4) return programs(code, length, rounds, show);

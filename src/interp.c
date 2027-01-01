@@ -562,7 +562,7 @@ static bool system_op(Cpu *c, u32 i)
         switch (reg) {
         case 0x5A10: c->nzcv = v >> 28 & 15; return true;
         case 0x5A15: return true;
-        case 0x5A20: c->fpcr = (u32)v; return true;
+        case 0x5A20: set_fpcr(c, (u32)v); return true;
         case 0x5A21: c->fpsr = (u32)v; return true;
         case 0x5E82: c->tpidr = v; return true;
         }

@@ -142,7 +142,6 @@ static void retranslate(u64 pc)
 
 static u8 *on_retry(Cpu *c)
 {
-    retranslate(c->pc);
     cpu_step(c);
     return resume(c);
 }
@@ -205,8 +204,9 @@ bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c)
     EXCEPTION_RECORD *r = e->ExceptionRecord;
     CONTEXT *x = e->ContextRecord;
     u64 fault = r->ExceptionInformation[1];
-    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return false;
-    if (fault - CODE_BASE < TABLE_END) return VirtualAlloc((void *)(fault & ~(u64)(GRAIN - 1)), GRAIN, MEM_COMMIT, PAGE_READWRITE);
+    bool memory = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
+    if (!memory && r->ExceptionCode != (DWORD)EXCEPTION_FLT_INVALID_OPERATION && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_TRAPS && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_FAULTS) return false;
+    if (memory && fault - CODE_BASE < TABLE_END) return VirtualAlloc((void *)(fault & ~(u64)(GRAIN - 1)), GRAIN, MEM_COMMIT, PAGE_READWRITE);
     if (!c || x->Rip - (u64)base >= CODE_SIZE) return false;
     if (x->Rip < (u64)units_from) {
         if (x->Rcx != CODE_BASE) return false;
@@ -223,9 +223,9 @@ bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c)
     const u32 *m = marks + u->marks;
     u32 k = u->n - 1;
     while (k && m[k] >> 3 > host - u->host) k--;
-    while (k && m[k - 1] >> 3 == m[k] >> 3) k--;
     jit_context(c, x, m[k] & 7);
     c->pc = u->pc + k * 4;
+    if (memory) retranslate(c->pc);
     x->Rax = c->pc;
     x->Rip = (u64)thunks[T_RETRY];
     return true;

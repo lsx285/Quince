@@ -47,7 +47,16 @@ static __declspec(align(64)) unsigned char mem[256];
     X(34, "xor chain + cmp [m],0; jne", 1, "xor %%r8, %%rax\n cmpl $0, 128(%%r9)\n jne 2f\n 2:") \
     X(35, "load chain via [r9]", 1, "mov (%%r9,%%rax,1), %%rax\n and $0, %%eax") \
     X(36, "xor r,[m] from state", 1, "xor 24(%%r9), %%rax") \
-    X(37, "8 independent xor r,r", 1, "xor %%r8, %%rax\n xor %%r8, %%rcx\n xor %%r8, %%rdx\n xor %%r8, %%r10\n xor %%r8d, %%eax\n xor %%r8d, %%ecx\n xor %%r8d, %%edx\n xor %%r8d, %%r10d")
+    X(37, "8 independent xor r,r", 1, "xor %%r8, %%rax\n xor %%r8, %%rcx\n xor %%r8, %%rdx\n xor %%r8, %%r10\n xor %%r8d, %%eax\n xor %%r8d, %%ecx\n xor %%r8d, %%edx\n xor %%r8d, %%r10d") \
+    X(38, "addsd + vmovq x,x", 1, "vaddsd %%xmm1, %%xmm0, %%xmm0\n vmovq %%xmm0, %%xmm0") \
+    X(39, "addsd + movsd merge zero", 1, "vaddsd %%xmm1, %%xmm0, %%xmm0\n vmovsd %%xmm0, %%xmm2, %%xmm0") \
+    X(40, "addsd + blendpd zero", 1, "vaddsd %%xmm1, %%xmm0, %%xmm0\n vblendpd $1, %%xmm0, %%xmm2, %%xmm0") \
+    X(41, "fma231 chain", 1, "vfmadd231sd %%xmm1, %%xmm1, %%xmm0") \
+    X(42, "fma231 + vmovq", 1, "vfmadd231sd %%xmm1, %%xmm1, %%xmm0\n vmovq %%xmm0, %%xmm0") \
+    X(43, "fma213 via copy, addend chain", 1, "vmovaps %%xmm1, %%xmm2\n vfmadd213sd %%xmm0, %%xmm1, %%xmm2\n vmovaps %%xmm2, %%xmm0") \
+    X(44, "addsd + vxorpd + blendpd", 1, "vaddsd %%xmm1, %%xmm0, %%xmm0\n vxorps %%xmm2, %%xmm2, %%xmm2\n vblendpd $1, %%xmm0, %%xmm2, %%xmm0") \
+    X(45, "addpd + vmovq", 1, "vaddpd %%xmm1, %%xmm0, %%xmm0\n vmovq %%xmm0, %%xmm0") \
+    X(46, "addsd + vandpd", 1, "vaddsd %%xmm1, %%xmm0, %%xmm0\n vandpd %%xmm2, %%xmm0, %%xmm0")
 #define DEF(t, n, c, b) CASE(t, n, c, b)
 LIST(DEF)
 #define ROW(t, n, c, b) {f##t, n},

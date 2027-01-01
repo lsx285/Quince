@@ -190,7 +190,7 @@ static Ret restore(Cpu *c, const Context *u)
     c->nzcv = m->cpsr >> 28;
     memcpy(c->v, m->v, sizeof c->v);
     c->fpsr = m->fpsr;
-    c->fpcr = m->fpcr;
+    set_fpcr(c, m->fpcr);
     self->sigmask = u->mask;
     return (Ret){.err = -1};
 }

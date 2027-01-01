@@ -63,3 +63,34 @@ xor r,[m] from state                   1.00     1.00
 ```
 
 Decisions: integer guest registers without a host register live in memory (store and reload cost half a cycle); vector registers get host registers first (reload costs seven); no read-modify-write on guest state on Lion Cove; `lock or` or `xchg` instead of `mfence`.
+
+## Guest kernels, native vector code (`bench/guest.c`)
+
+Compiled for arm64 with Xcode's clang `-O2` and run by Quince; "native" is the same file compiled by clang `-O2` for this CPU. Milliseconds, best of 6 interleaved runs of 3 passes each, Core Ultra 5 250KF Plus.
+
+| kernel | native | before | after |
+|--------|-------:|-------:|------:|
+| calls  | 27.7 | 30.1 | 30.4 |
+| sieve  | 34.1 | 109.7 | 30.6 |
+| hash   | 58.3 | 68.5 | 69.1 |
+| sort   | 46.9 | 53.9 | 54.3 |
+| trees  | 40.5 | 32.8 | 33.6 |
+| matrix | 15.6 | 27.9 | 24.9 |
+| bodies | 13.8 | 507.8 | 43.9 |
+| text   | 20.0 | 3022.5 | 34.6 |
+
+"After" adds native code for across-lane, by-element, widening, pairwise, permute, conversion, AES, SHA-256 and structure load/store instructions, drops the NaN check after every floating-point operation (the invalid-operation exception is unmasked instead, so only an operation that creates a NaN goes to the interpreter), and tracks which registers already have a clear upper lane across loops.
+
+## Clearing the upper lane inside a dependency chain (`bench/latency.c`)
+
+Cycles per step.
+
+| chain | Lion Cove | Skymont |
+|-------|----------:|--------:|
+| addsd | 2.00 | 2.00 |
+| addsd + vmovq (or vmovsd, vblendpd, vandpd) | 3.99 | 6.99 |
+| vfmadd231sd | 3.99 | 3.99 |
+| vfmadd231sd + vmovq | 6.98 | 7.98 |
+| vmovaps + vfmadd213sd + vmovaps | 3.99 | 3.99 |
+
+Clearing costs a multiple of its own latency because it breaks the fast FP-to-FP forwarding, so the translator proves the lane is clear instead of clearing it.

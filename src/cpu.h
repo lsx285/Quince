@@ -26,9 +26,10 @@ typedef struct Cpu {
     u32 flags0, irq;
     bool interrupted;
     V v[32];
-    V k[24];
-    void *fn_step, *fn_link, *fn_svc, *host_sp, *host_limit;
+    V k[60];
+    void *host_sp, *host_limit;
     u64 link, address_mask;
+    u32 mxcsr, host_mxcsr;
 } Cpu;
 
 enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };
@@ -42,6 +43,12 @@ u64 boot_time(void);
 static inline u64 zr(const Cpu *c, u32 r) { return r == 31 ? 0 : c->x[r]; }
 static inline void set_zr(Cpu *c, u32 r, u64 v) { if (r != 31) c->x[r] = v; }
 static inline i64 sext(u64 v, u32 bits) { return (i64)(v << (64 - bits)) >> (64 - bits); }
+
+static inline void set_fpcr(Cpu *c, u32 v)
+{
+    c->fpcr = v;
+    c->mxcsr = 0x1F00 | (v >> 22 & 1) << 14 | (v >> 23 & 1) << 13 | (v >> 24 & 1) * 0x8040;
+}
 
 static inline bool cond_holds(u32 f, u32 cond)
 {
