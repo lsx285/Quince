@@ -1,4 +1,5 @@
 #include "file.h"
+#include <psapi.h>
 #include <io.h>
 
 NTSYSAPI NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
@@ -906,10 +907,29 @@ void stop_main(const wchar_t *dir)
     unlock();
 }
 
-static void print_stack(HANDLE p, u64 cpu)
+static void print_stack(HANDLE p, u64 cpu, u32 running)
 {
     u64 x[33], frame[2];
     if (!ReadProcessMemory(p, (void *)cpu, x, sizeof x, nullptr)) return;
+    HANDLE t = running ? OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, running) : nullptr;
+    if (t) {
+        CONTEXT c = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+        SuspendThread(t);
+        if (GetThreadContext(t, &c)) {
+            HMODULE m;
+            DWORD n;
+            u64 stack[256] = {};
+            K32EnumProcessModules(p, &m, sizeof m, &n);
+            ReadProcessMemory(p, (void *)c.Rsp, stack, sizeof stack, nullptr);
+            printf("        running at %llx host", c.Rip);
+            for (u32 i = 0; i < countof(stack); i++)
+                if (stack[i] - (u64)m < 0x200000) printf(" %llx", stack[i] - (u64)m);
+            putchar('\n');
+            x[29] = c.R13;
+        }
+        ResumeThread(t);
+        CloseHandle(t);
+    }
     printf("        %llx %llx", x[32], x[30]);
     for (u32 i = 0; i < 40 && ReadProcessMemory(p, (void *)x[29], frame, 16, nullptr) && frame[0] > x[29]; i++) {
         printf(" %llx", frame[1] & ((1ull << 47) - 1));
@@ -938,7 +958,7 @@ void list_main(const wchar_t *dir)
             printf("    thread %llu win %u waits for %p mask %x in %s %d", h->tid, h->wintid, h->chan, h->sigmask, h->number < 0 ? "trap" : call_name((u32)h->number), h->number);
             for (u32 i = 0; i < countof(h->call); i++) printf(" %llx", h->call[i]);
             putchar('\n');
-            if (p) print_stack(p, h->cpu);
+            if (p) print_stack(p, h->cpu, h->chan ? 0 : h->wintid);
         }
         if (p) CloseHandle(p);
         const Pool *w = &t->pool;

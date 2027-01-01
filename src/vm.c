@@ -419,7 +419,8 @@ bool vm_zero(u64 at, u64 size)
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
 {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
-    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && vm_fault(r->ExceptionInformation[1], r->ExceptionInformation[0] == 1)) return EXCEPTION_CONTINUE_EXECUTION;
+    u64 kind = r->ExceptionInformation[0];
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && kind != EXCEPTION_EXECUTE_FAULT && vm_fault(r->ExceptionInformation[1], kind == EXCEPTION_WRITE_FAULT)) return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

@@ -13,8 +13,8 @@ typedef struct {
     bool ool;
 } Call;
 
-static inline u32 arg32(const Call *c, u32 off) { return rd32(c->in + off); }
-static inline u64 arg64(const Call *c, u32 off) { return rd64(c->in + off); }
+static inline u32 arg32(const Call *c, u32 off) { return c->end - c->in >= (i64)off + 4 ? rd32(c->in + off) : 0; }
+static inline u64 arg64(const Call *c, u32 off) { return c->end - c->in >= (i64)off + 8 ? rd64(c->in + off) : 0; }
 static inline void put32(Call *c, u32 v) { memcpy(c->out, &v, 4), c->out += 4; }
 static inline void put64(Call *c, u64 v) { memcpy(c->out, &v, 8), c->out += 8; }
 static inline void put(Call *c, const void *p, u32 n) { memcpy(c->out, p, n), c->out += (n + 3) & ~3u; }
