@@ -637,6 +637,56 @@ static Ret flags_fn(HANDLE h, const void *p)
 static Ret mode_fn(HANDLE h, const void *p) { return set_mode(h, *(const u32 *)p); }
 static Ret times_fn(HANDLE h, const void *p) { return set_times(h, p); }
 
+typedef struct {
+    u32 common;
+    const u8 *at, *end;
+} NewAttributes;
+
+static Ret attributes_fn(HANDLE h, const void *arg)
+{
+    NewAttributes a = *(const NewAttributes *)arg;
+    struct {
+        i64 birth, access, write, change;
+        ULONG attrs;
+    } b = {};
+    for (u32 left = a.common; left; left &= left - 1) {
+        u32 bit = left & -left, size = bit & 0x40078100 ? 4 : bit & 0x10003E00 ? 16 : bit == 0x4000 ? 32 : bit == 0x400000 ? 8 : 0;
+        if (!size || a.at + size > a.end) return fail(EINVAL);
+        u32 v = rd32(a.at);
+        i64 t[2];
+        if (size == 16) memcpy(t, a.at, 16);
+        Ret r = {};
+        switch (bit) {
+        case 0x200: b.birth = nt_time(t); break;
+        case 0x400: b.write = nt_time(t); break;
+        case 0x1000: b.access = nt_time(t); break;
+        case 0x8000: r = owner_fn(h, (u32[]){v, ~0u}); break;
+        case 0x10000: r = owner_fn(h, (u32[]){~0u, v}); break;
+        case 0x20000: r = set_mode(h, v); break;
+        case 0x40000: r = flags_fn(h, &v); break;
+        }
+        if (r.err) return r;
+        a.at += size;
+    }
+    if (!(a.common & 0x1600)) return ok(0);
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = NtSetInformationFile(h, &io, &b, sizeof b, INFO_BASIC);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
+static Ret set_attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 from, u64 size, u32 opts)
+{
+    constexpr ACCESS_MASK ACCESS = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA;
+    NewAttributes a = {list[1], (const u8 *)from, (const u8 *)from + size};
+    if (path) return on_path(dir, path, !(opts & 1), ACCESS, attributes_fn, &a);
+    File *f = file_get(fd);
+    HANDLE h = f && f->h ? reopen(f->h, ACCESS) : nullptr;
+    if (!h) return fail(f ? EINVAL : EBADF);
+    Ret r = attributes_fn(h, &a);
+    NtClose(h);
+    return r;
+}
+
 static Ret truncate_handle(HANDLE h, const void *p)
 {
     i64 size = *(const i64 *)p;
@@ -1066,7 +1116,9 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 191: case 192: return path_limit((u32)a[1]);
     case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
-    case 221: case 229: case 524: return ok(0);
+    case 221: return set_attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
+    case 229: return set_attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
+    case 524: return set_attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
     case 234: case 235: case 236: case 237: case 238: case 239: case 240: case 241: return xattr_call(n, a);
     case 242: case 245:
         if (a[1] == 0x40084A6A) return *(u64 *)a[2] = 0, ok(0);
