@@ -1,0 +1,14 @@
+name: Apple silicon test vectors
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  vectors:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: clang -std=c23 -O1 -o hardware tests/hardware.c && sysctl machdep.cpu.brand_string && ./hardware vectors.bin && gzip -k vectors.bin && ls -la
+      - uses: actions/upload-artifact@v5
+        with:
+          name: vectors
+          path: vectors.bin

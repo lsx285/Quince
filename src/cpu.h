@@ -1,0 +1,54 @@
+#pragma once
+#include "base.h"
+
+typedef union {
+    u8 b[16];
+    u16 h[8];
+    u32 s[4];
+    u64 d[2];
+    i8 sb[16];
+    i16 sh[8];
+    i32 ss[4];
+    i64 sd[2];
+    float f[4];
+    double g[2];
+    __m128i m;
+} V;
+
+enum { FN = 8, FZ = 4, FC = 2, FV = 1 };
+
+typedef struct Cpu {
+    u64 x[32];
+    u64 pc;
+    u32 nzcv, fpcr, fpsr, stop;
+    u64 tpidr, tpidrro;
+    u64 ex_addr, ex_val[2];
+    V v[32];
+} Cpu;
+
+enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };
+
+u32 cpu_step(Cpu *c);
+bool simd_step(Cpu *c, u32 i);
+u64 bitmask_imm(u32 n, u32 immr, u32 imms, u32 width);
+u64 mach_time(void);
+
+static inline u64 zr(const Cpu *c, u32 r) { return r == 31 ? 0 : c->x[r]; }
+static inline void set_zr(Cpu *c, u32 r, u64 v) { if (r != 31) c->x[r] = v; }
+static inline i64 sext(u64 v, u32 bits) { return (i64)(v << (64 - bits)) >> (64 - bits); }
+
+static inline bool cond_holds(u32 f, u32 cond)
+{
+    bool r;
+    switch (cond >> 1) {
+    case 0: r = f & FZ; break;
+    case 1: r = f & FC; break;
+    case 2: r = f & FN; break;
+    case 3: r = f & FV; break;
+    case 4: r = (f & FC) && !(f & FZ); break;
+    case 5: r = !(f & FN) == !(f & FV); break;
+    case 6: r = !(f & FZ) && !(f & FN) == !(f & FV); break;
+    default: return true;
+    }
+    return r ^ (cond & 1);
+}
