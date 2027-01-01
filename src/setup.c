@@ -118,7 +118,7 @@ static void keep_programs(const wchar_t *root)
     static const wchar_t *const daemons[] = {
         L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
         L"com.apple.coreservicesd", L"com.apple.bsd.dirhelper", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated",
-        L"com.apple.configd", L"com.apple.containermanagerd.system", L"com.apple.coreservices.launchservicesd", L"com.apple.diskarbitrationd", L"com.apple.runningboardd",
+        L"com.apple.configd", L"com.apple.containermanagerd.system", L"com.apple.FileCoordination", L"com.apple.iconservices.iconservicesagent", L"com.apple.iconservices.iconservicesd", L"com.apple.coreservices.appleevents", L"com.apple.coreservices.launchservicesd", L"com.apple.diskarbitrationd", L"com.apple.runningboardd",
         L"com.apple.tccd.system", L"com.apple.WindowServer"};
     wchar_t path[1024];
     for (u32 i = 0; i < countof(boot); i++) {

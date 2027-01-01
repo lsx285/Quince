@@ -30,6 +30,7 @@ static const Property HID_INPUT[] = {
 };
 
 static const Property INTERCONNECT[] = {STR("Physical Interconnect", "Apple Fabric"), STR("Physical Interconnect Location", "Internal")};
+static const Property ICON[] = {STR("CFBundleIdentifier", "com.apple.iokit.IOStorageFamily"), STR("IOBundleResourceFile", "Internal.icns")};
 
 #define HID_SERVICE(page, usage, product) \
     {"HIDServiceSupport", FLAG, 1}, {"DeviceUsagePairs", ARRAY, 1, .item = &(const Property)DICT(nullptr, ((const Property[]){WORD("DeviceUsagePage", page), WORD("DeviceUsage", usage)}))}, \
@@ -66,7 +67,7 @@ static const struct {
     [OPTIONS] = {"options", "IODTNVRAM:IOService:IORegistryEntry:OSObject", PLATFORM, true},
     [SURFACE] = {"IOSurfaceRoot", "IOSurfaceRoot:IOService:IORegistryEntry:OSObject", RESOURCES},
     [HID] = {"IOHIDSystem", "IOHIDSystem:IOService:IORegistryEntry:OSObject", RESOURCES, false, {DICT("HIDParameters", HID_INPUT)}},
-    [DRIVE] = {"QuinceDisk", "IOBlockStorageDevice:IOService:IORegistryEntry:OSObject", PLATFORM, false, {DICT("Protocol Characteristics", INTERCONNECT)}},
+    [DRIVE] = {"QuinceDisk", "IOBlockStorageDevice:IOService:IORegistryEntry:OSObject", PLATFORM, false, {DICT("Protocol Characteristics", INTERCONNECT), DICT("IOMediaIcon", ICON)}},
     [DISK] = {"AppleAPFSMedia", "AppleAPFSMedia:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DRIVE, false, VOLUME("", 4, 1, "3E1E5D0C-27A3-4B0E-9C55-5175696E0001")},
     [SYSTEM_VOLUME] = {"Macintosh HD", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s1", 5, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0011")},
     [BOOT_VOLUME] = {"Preboot", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s2", 6, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0012")},

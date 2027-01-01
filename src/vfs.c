@@ -293,7 +293,11 @@ i32 vfs_readlink(const char *path, char *out, u32 cap)
     i32 err = vfs_real(path, false, real, sizeof real);
     if (err) return -err;
     const char *t = link_target(real, (u32)strlen(real));
-    if (!t) return -EINVAL;
+    if (!t) {
+        HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+        if (h) CloseHandle(h);
+        return h ? -EINVAL : -err;
+    }
     u32 n = min((u32)strlen(t), cap);
     memcpy(out, t, n);
     return (i32)n;
