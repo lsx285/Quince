@@ -59,7 +59,13 @@ static int cmd_ps(wchar_t **a)
 
 static int cmd_show(wchar_t **a)
 {
-    show_main(a[0]);
+    show_main(a[0], PHONE);
+    return 0;
+}
+
+static int cmd_desktop(wchar_t **a)
+{
+    show_main(a[0], DESKTOP);
     return 0;
 }
 
@@ -83,6 +89,7 @@ static const struct {
     {L"prepare", 1, cmd_prepare, "prepare <root>"},
     {L"ps", 1, cmd_ps, "ps <root>"},
     {L"show", 1, cmd_show, "show <root>"},
+    {L"desktop", 1, cmd_desktop, "desktop <root>"},
     {L"stop", 1, cmd_stop, "stop <root>"},
     {L"serve", 1, cmd_serve},
     {L"guest", 1, cmd_guest},

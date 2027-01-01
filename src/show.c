@@ -21,6 +21,7 @@ static IDXGISwapChain *chain;
 static ID3D11Texture2D *screen;
 static ID3D11ShaderResourceView *view;
 static u32 width, height;
+static Display display;
 
 static void check(HRESULT r, const char *what)
 {
@@ -71,6 +72,7 @@ static void resize_screen(HWND window, const Shown *s)
     MONITORINFO m = {.cbSize = sizeof m};
     GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
     i32 h = (m.rcWork.bottom - m.rcWork.top) * 85 / 100, w = (i32)((i64)h * width / height);
+    if (display == DESKTOP) w = (i32)width, h = (i32)height;
     RECT r = {0, 0, w, h};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForWindow(window));
     w = r.right - r.left, h = r.bottom - r.top;
@@ -101,7 +103,7 @@ static void draw(HWND window)
 static void refresh(HWND window)
 {
     Shown s;
-    if (!surface_shown(&s)) return;
+    if (!surface_shown(display, &s)) return;
     if (s.width != width || s.height != height) resize_screen(window, &s), s.left = s.top = 0, s.right = width, s.bottom = height;
     D3D11_BOX b = {s.left, s.top, 0, min(s.right, width), min(s.bottom, height), 1};
     if (b.left >= b.right || b.top >= b.bottom) return;
@@ -121,6 +123,7 @@ static void touch(HWND window, LPARAM l, Phase phase)
 static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
 {
     static u64 moved;
+    if (display == DESKTOP && id >= WM_MOUSEFIRST && id <= WM_MOUSELAST) return 0;
     switch (id) {
     case WM_LBUTTONDOWN:
         SetCapture(window);
@@ -150,16 +153,17 @@ static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
     return DefWindowProcW(window, id, w, l);
 }
 
-void show_main(const wchar_t *dir)
+void show_main(const wchar_t *dir, Display d)
 {
+    display = d;
     vfs_init(dir);
     kernel_open();
-    HANDLE wait[] = {frame_event(), OpenProcess(SYNCHRONIZE, FALSE, K->server)};
-    if (!wait[1]) die("no simulator is running");
+    HANDLE wait[] = {frame_event(d), OpenProcess(SYNCHRONIZE, FALSE, K->server)};
+    if (!wait[1]) die("nothing is running");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW c = {.lpfnWndProc = on_message, .hInstance = GetModuleHandleW(nullptr), .hCursor = LoadCursorW(nullptr, IDC_ARROW), .lpszClassName = L"Quince"};
     RegisterClassW(&c);
-    HWND window = CreateWindowExW(0, c.lpszClassName, L"Quince", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 400, 800, nullptr, nullptr, c.hInstance, nullptr);
+    HWND window = CreateWindowExW(0, c.lpszClassName, d == DESKTOP ? L"Quince Desktop" : L"Quince", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 400, 800, nullptr, nullptr, c.hInstance, nullptr);
     if (!window) die("cannot create a window (%lu)", GetLastError());
     open_gpu(window);
     refresh(window);

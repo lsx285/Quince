@@ -95,15 +95,16 @@ static HANDLE event_of(const Thread *t)
     return *h;
 }
 
-HANDLE frame_event(void)
+HANDLE frame_event(Display d)
 {
-    static HANDLE h;
+    static HANDLE all[DISPLAYS];
+    HANDLE h = all[d];
     if (!h) {
         wchar_t name[64];
-        swprintf(name, countof(name), L"%ls-frame", prefix);
+        swprintf(name, countof(name), L"%ls-frame-%u", prefix, d);
         if (!(h = CreateEventW(nullptr, FALSE, FALSE, name))) die("cannot create an event (%lu)", GetLastError());
     }
-    return h;
+    return all[d] = h;
 }
 
 static void release(Thread *t) { SetEvent(event_of(t)); }

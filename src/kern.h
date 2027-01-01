@@ -163,6 +163,8 @@ typedef struct Host {
     Thread *thread;
 } Host;
 
+typedef enum { PHONE, DESKTOP, DISPLAYS } Display;
+
 typedef struct {
     u64 magic, used, committed;
     void *free[40];
@@ -181,7 +183,10 @@ typedef struct {
     Sock *names;
     struct Lock **locks;
     struct Surface *surfaces;
-    u32 surface_id, shown, dirty[4];
+    u32 surface_id;
+    struct {
+        u32 shown, dirty[4];
+    } display[DISPLAYS];
     Port *touch;
     alignas(64) volatile u32 lock;
 } Kernel;
@@ -222,12 +227,12 @@ typedef struct {
     const u8 *pixels;
 } Shown;
 void surface_present(const Msg *m);
-bool surface_shown(Shown *out);
+bool surface_shown(Display d, Shown *out);
 typedef enum { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP } Phase;
 void touch_register(Port *p);
 void touch_send(double x, double y, Phase phase);
-HANDLE frame_event(void);
-void show_main(const wchar_t *dir);
+HANDLE frame_event(Display d);
+void show_main(const wchar_t *dir, Display d);
 void surface_unport(Port *p);
 u32 iokit_trap(const u64 *a);
 void iterator_free(Port *p);
