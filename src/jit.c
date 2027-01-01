@@ -1862,6 +1862,7 @@ void jit_translate(Block *b, u8 *at)
         for (; first <= (pc - b->pc) / 4; first++) b->marks[first] = (u32)(from - at) << 3 | live;
     }
     b->n = (u32)((pc - b->pc) / 4);
+    if (b->n < UNIT) at_label[b->n] = nullptr;
     if (open) {
         sync_flags(pc, false);
         pc -= 4;
