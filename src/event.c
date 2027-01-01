@@ -253,28 +253,28 @@ static u32 qos_of(u32 pri)
     return bits ? 32 - _lzcnt_u32(bits) : 0;
 }
 
-static i32 loop_words(Event *e)
+static i32 loop_state(Kq *q, Event *e)
 {
+    if (e->fflags & WL_END && q->owner == self) q->owner = nullptr;
     u64 *at = (u64 *)e->ext[1];
     if (!at || !(e->fflags & (WL_REQUEST | WL_WAIT | WL_WAKE | 0x10 | WL_END | WL_DISCOVER | WL_IPC))) return 0;
     u64 v = *at;
     bool stale = (v & e->ext[2]) != (e->ext[3] & e->ext[2]);
     e->ext[3] = v;
-    return stale ? ESTALE : 0;
+    if (stale) return ESTALE;
+    if (e->fflags & WL_DISCOVER) {
+        Entry *t = (u32)v & ~3u ? entry_of(task, (u32)v | 3) : nullptr;
+        Thread *owner = t && t->port->kind == PORT_THREAD ? (Thread *)t->port->object : nullptr;
+        q->owner = owner == q->servicer ? nullptr : owner;
+    }
+    return 0;
 }
 
 static i32 loop_note(Kq *q, Note *n, Event *e, bool attaching)
 {
     u32 cmd = e->fflags & WL_COMMANDS;
-    i32 err = loop_words(e);
+    i32 err = loop_state(q, e);
     if (err) return err;
-    u32 owner = 0;
-    if (e->fflags & WL_DISCOVER && e->ext[1]) owner = (u32)*(u64 *)e->ext[1] & ~3u;
-    if (owner) {
-        Entry *t = entry_of(task, owner | 3);
-        q->owner = t && t->port->kind == PORT_THREAD ? (Thread *)t->port->object : nullptr;
-    }
-    if (e->fflags & WL_END && q->owner == self) q->owner = nullptr;
     if (cmd == WL_REQUEST) {
         if (e->flags & REMOVE) return 0;
         q->qos = max(qos_of((u32)e->qos), 1u);
@@ -322,7 +322,7 @@ static i32 change(Kq *q, Event *e, bool *skip)
     *skip = false;
     if (!n && !(e->flags & ADD)) {
         if (e->filter == WORKLOOP) {
-            err = loop_words(e);
+            err = loop_state(q, e);
             if (!err && (e->fflags & WL_COMMANDS) == WL_WAKE) return 0;
             if (e->fflags & WL_IGNORE && err == ESTALE) return 0;
         }

@@ -44,7 +44,7 @@ static bool assign(Task *t, Thread *h, bool commit)
     }
     Kq *best = nullptr;
     for (q = p->loops; q; q = q->next)
-        if (q->head && !q->servicer && (!best || q->qos > best->qos)) best = q;
+        if (q->head && !q->servicer && !q->owner && (!best || q->qos > best->qos)) best = q;
     u32 room = p->nactive < cpus(), qos = 0;
     for (u32 i = 7; i && !qos; i--)
         if (p->plain[1][i] || (room && (p->plain[0][i] || p->coop[i]))) qos = i;
@@ -221,7 +221,7 @@ static Ret back_to_pool(Cpu *c, u64 list, u32 n)
     if (list && n && q) {
         u64 out = h->stack + STACK + GUARD + OFFSET - LIST;
         kq_change(q, (const u64 *)list, n, 72, out, 16, &errors);
-        if (errors || q->head) {
+        if (errors || (q->head && !q->owner)) {
             enter(c, h, errors);
             if (c->x[5]) {
                 pool_kick(task);
