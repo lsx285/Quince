@@ -295,17 +295,6 @@ static Ret audit_call(u32 n, const u64 *a)
     return fail(ENOSYS);
 }
 
-static Ret code_sign(u32 op, u64 buf, u64 size)
-{
-    switch (op) {
-    case 0: *(u32 *)buf = 0x26000001 | 0x200 | 0x4000000; return ok(0);
-    case 5: memset((void *)buf, 0x51, min(size, 20ull)); return ok(0);
-    case 17: if (buf) *(u32 *)buf = 1; return ok(0);
-    case 7: case 10: case 11: case 14: case 16: return fail(ENOENT);
-    }
-    return op == 1 || op == 2 || op == 3 || op == 8 || op == 9 || op == 12 ? ok(0) : fail(EINVAL);
-}
-
 static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
 {
     if (call == 5 || call == 8 || call == 15) return ok(0);
@@ -519,7 +508,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 96: case 100: return ok(0);
     case 116: return time_of_day(a[0], a[1], a[2]);
     case 117: return usage(a[1]);
-    case 169: case 170: return code_sign((u32)a[1], a[2], a[3]);
+    case 169: case 170: return sign_call((u32)a[0], (u32)a[1], a[2], a[3]);
     case 194: return rlimit((u32)a[0], a[1]);
     case 195: return ok(0);
     case 197: return map(a[0], a[1], (u32)a[2], (u32)a[3], (i32)a[4], a[5]);

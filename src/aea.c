@@ -231,7 +231,7 @@ static void CALLBACK segment_job(PTP_CALLBACK_INSTANCE, void *arg)
     if (!InterlockedDecrement(&a->pending)) SetEvent(a->idle);
 }
 
-void aea_decrypt(const u8 *p, u64 size, HANDLE out)
+void aea_decrypt(const u8 *p, u64 size, const wchar_t *key, HANDLE out)
 {
     BCryptOpenAlgorithmProvider(&aes_ecb, BCRYPT_AES_ALGORITHM, nullptr, 0);
     BCryptSetProperty(aes_ecb, BCRYPT_CHAINING_MODE, (u8 *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0);
@@ -242,7 +242,8 @@ void aea_decrypt(const u8 *p, u64 size, HANDLE out)
     const u8 *auth = p + 12, *salt = auth + alen, *root = salt + 32, *tag = root + 80, *at = tag + 32;
     if (164ull + alen > size) die("image is truncated");
     u8 user[32], main[32], k[80], hdr[48], info[11] = "AEA_AMK";
-    fetch_key(auth, alen, user);
+    if (!key) fetch_key(auth, alen, user);
+    else if (!CryptStringToBinaryW(key, 0, CRYPT_STRING_BASE64, user, &(DWORD){sizeof user}, nullptr, nullptr)) die("bad image key");
     memcpy(info + 7, p + 4, 4);
     hkdf(user, salt, 32, info, 11, main, 32);
     hkdf(main, nullptr, 0, "AEA_RHEK", 8, k, 80);

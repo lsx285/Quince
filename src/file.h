@@ -50,6 +50,7 @@ i32 stat_path(i32 dir, const char *path, bool follow, Stat *s);
 Ret file_random(u64 buf, u64 n);
 Ret file_seek(File *f, i64 off, u32 whence);
 Ret file_lock(File *f, u32 cmd, u64 arg);
+Ret sign_call(u32 pid, u32 op, u64 buf, u64 size);
 Ret xattr_call(u32 n, const u64 *a);
 Ret file_flock(File *f, u32 op);
 void locks_drop(u64 ino, const void *owner);

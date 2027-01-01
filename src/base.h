@@ -64,5 +64,5 @@ bool host_write(HANDLE h, const void *data, u64 size, u64 offset);
 
 void unxip(const wchar_t *archive, const wchar_t *out);
 void apfs_extract(const wchar_t *image, const wchar_t *out);
-void aea_decrypt(const u8 *p, u64 size, HANDLE out);
+void aea_decrypt(const u8 *p, u64 size, const wchar_t *key, HANDLE out);
 void udif_expand(View v, HANDLE out);
