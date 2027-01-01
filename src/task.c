@@ -76,11 +76,11 @@ static DWORD WINAPI controller(void *arg)
             lock();
             continue;
         }
+        remote_run();
         for (Thread *t = task->threads; t; t = t->next)
             if (t->cpu && !t->chan && signal_due(t)) ((Cpu *)t->cpu)->irq = 1;
-        remote_run();
         u64 next = pool_timers(task);
-        sleep_on(&task->control, next);
+        if (task->pool.creating != 1) sleep_on(&task->control, next);
     }
 }
 
@@ -918,6 +918,13 @@ static void print_stack(HANDLE p, u64 cpu)
     putchar('\n');
 }
 
+static void print_queue(const Kq *q, const char *kind)
+{
+    if (!q || !q->head) return;
+    printf("    %s queue %llx qos %u servicer %llu owner %llu\n", kind, q->id, q->qos, q->servicer ? q->servicer->tid : 0, q->owner ? q->owner->tid : 0);
+    for (const Note *n = q->head; n; n = n->active_next) printf("        event %d of %llx flags %x qos %x%s\n", n->filter, n->ident, n->flags, n->qos, n->off ? " off" : "");
+}
+
 void list_main(const wchar_t *dir)
 {
     vfs_init(dir);
@@ -934,6 +941,10 @@ void list_main(const wchar_t *dir)
             if (p) print_stack(p, h->cpu);
         }
         if (p) CloseHandle(p);
+        const Pool *w = &t->pool;
+        if (w->open) printf("    workers %u active %u creating %u%s\n", w->nthreads, w->nactive, w->creating, w->idle ? " some idle" : "");
+        print_queue(w->kq, "shared");
+        for (const Kq *q = w->loops; q; q = q->next) print_queue(q, "loop");
     }
     unlock();
 }

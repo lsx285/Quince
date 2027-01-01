@@ -296,7 +296,7 @@ static void put_stat(const Stat *s, u64 to)
 Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
 {
     char real[1024];
-    i32 err = path_at(dir, path, !(flags & (O_NOFOLLOW | O_SYMLINK)), real);
+    i32 err = path_at(dir, path, !(flags & (O_NOFOLLOW | O_NOFOLLOW_ANY | O_SYMLINK)), real);
     if (err) return fail(err);
     u32 acc = flags & O_ACCMODE, kind = device_kind(real);
     if (!strncmp(real, "dev/fd/", 7)) {
@@ -659,7 +659,7 @@ static Ret control(i32 fd, u32 cmd, u64 arg)
     case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
     case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
     case 7: case 8: case 9: case 10: case 66: case 90: case 91: case 92: case 93: case 94: return file_lock(f, cmd, arg);
-    case 42: case 44: case 45: case 48: case 51: case 62: case 73: case 85: case 95: case 99: case 104: return ok(0);
+    case 42: case 44: case 45: case 48: case 51: case 62: case 68: case 73: case 85: case 95: case 99: case 104: return ok(0);
     case 50: case 102: snprintf((char *)arg, 1024, "/%s", f->path); return ok(0);
     case 59: case 61: case 83: case 97: *(u64 *)arg = ~0ull; return ok(0);
     case 98: return ok(0);
@@ -1021,10 +1021,10 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 12: return change_dir(p0);
     case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(task->cwd, f->path); return ok(0);
     case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
-    case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & 0x20), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
+    case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & AT_NOFOLLOW), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);
     case 16: case 364: return on_path(AT_FDCWD, p0, n == 16, FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[1], (u32)a[2]});
-    case 468: return on_path(fd, p1, !(a[4] & 0x20), FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[2], (u32)a[3]});
+    case 468: return on_path(fd, p1, !(a[4] & AT_NOFOLLOW), FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[2], (u32)a[3]});
     case 123:
         if (!(f = file_get(fd))) return fail(EBADF);
         return f->kind == F_FILE || f->kind == F_DIR ? owner_fn(f->h, (u32[]){(u32)a[1], (u32)a[2]}) : ok(0);
@@ -1075,10 +1075,14 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 236: case 237: return ok(0);
     case 238: case 239: return fail(ENOATTR);
     case 240: case 241: return ok(0);
-    case 338: case 341: return stat_to(stat_path(AT_FDCWD, p0, true, &s), &s, a[1]);
-    case 340: case 342: return stat_to(stat_path(AT_FDCWD, p0, false, &s), &s, a[1]);
-    case 339: case 343: return (f = file_get(fd)) ? stat_to(stat_file(f, &s), &s, a[1]) : fail(EBADF);
-    case 469: case 470: return stat_to(stat_path(fd, p1, !(a[3] & 0x20), &s), &s, a[2]);
+    case 341: case 342: case 343:
+        if (a[3]) *(u64 *)a[3] = 0;
+        return file_call((u32[]){338, 340, 339}[n - 341], a, known);
+    case 462: case 517: return fail(ENOTSUP);
+    case 338: return stat_to(stat_path(AT_FDCWD, p0, true, &s), &s, a[1]);
+    case 340: return stat_to(stat_path(AT_FDCWD, p0, false, &s), &s, a[1]);
+    case 339: return (f = file_get(fd)) ? stat_to(stat_file(f, &s), &s, a[1]) : fail(EBADF);
+    case 469: case 470: return stat_to(stat_path(fd, p1, !(a[3] & AT_NOFOLLOW), &s), &s, a[2]);
     case 344: return read_dir(fd, a[1], a[2], (u64 *)a[3]);
     case 345: case 346: {
         if (n == 346 && !(f = file_get(fd))) return fail(EBADF);

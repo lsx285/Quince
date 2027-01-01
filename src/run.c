@@ -40,6 +40,22 @@ void dump(const Cpu *c)
     }
 }
 
+static thread_local bool in_call;
+
+static Ret guarded(Cpu *c, i64 n, const u64 *a)
+{
+    Ret r;
+    in_call = true;
+    __try {
+        r = n < 0 ? (Ret){mach_trap(c, (u32)-n, a)} : bsd_call(c, (u32)n, a);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        unlock_if_held();
+        r = (Ret){KERN_INVALID_ADDRESS, .err = EFAULT};
+    }
+    in_call = false;
+    return r;
+}
+
 static void call(Cpu *c)
 {
     i64 n = (i32)c->x[16];
@@ -57,14 +73,14 @@ static void call(Cpu *c)
             c->x[0] = mach_time();
             return;
         }
-        c->x[0] = mach_trap(c, (u32)-n, a);
+        c->x[0] = guarded(c, n, a).v0;
         if (trace) tracef("[%u] trap %lld(%llx, %llx, %llx, %llx) = %llx\n", task->pid, -n, a[0], a[1], a[2], a[3], c->x[0]);
         return;
     }
     c->arg0 = c->x[0];
     c->arg1 = c->x[1];
     c->flags0 = c->nzcv;
-    Ret r = bsd_call(c, (u32)n, a);
+    Ret r = guarded(c, n, a);
     if (trace) {
         bool path = n == 5 || n == 33 || n == 58 || n == 338 || n == 340 || n == 220 || n == 274;
         tracef("[%u] %s(%llx%s%s%s, %llx, %llx, %llx) = %llx err %d\n", task->pid, call_name((u32)n), a[0], path ? " \"" : "", path ? (char *)a[0] : "", path ? "\"" : "", a[1], a[2], a[3], r.v0, r.err);
@@ -110,6 +126,10 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
     EXCEPTION_RECORD *r = e->ExceptionRecord;
     if (jit_fault(e, current)) return EXCEPTION_CONTINUE_EXECUTION;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    if (in_call && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[1] < GUEST_HI) {
+        if (trace) tracef("  bad pointer %llx from host %llx\n", r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     tracef("fault %lx at %llx, host %llx\n", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
     if (current) dump(current);
     if (self) unlock_if_held(), task_exit(11);

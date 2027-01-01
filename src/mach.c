@@ -682,10 +682,10 @@ static u32 locked_trap(u32 n, const u64 *a)
     case 37:
         semaphore_signal((u32)a[1], false);
         return semaphore_wait((u32)a[0], FOREVER);
-    case 38: return semaphore_wait((u32)a[0], mach_time() + a[1] * 1000000000 + a[2]);
+    case 38: return semaphore_wait((u32)a[0], mach_time() + (u32)a[1] * 1000000000ull + (u32)a[2]);
     case 39:
         semaphore_signal((u32)a[1], false);
-        return semaphore_wait((u32)a[0], mach_time() + a[2] * 1000000000 + a[3]);
+        return semaphore_wait((u32)a[0], mach_time() + (u32)a[2] * 1000000000ull + (u32)a[3]);
     case 40: {
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         Port *p = e->port;
