@@ -1,24 +1,6 @@
 #include "file.h"
 
-static u64 thread_start, worker_start;
-static u32 pthread_size, tsd_offset;
-
-void thread_addrs(u64 start, u64 worker, u32 size, u32 tsd)
-{
-    thread_start = start;
-    worker_start = worker;
-    pthread_size = size;
-    tsd_offset = tsd;
-    pool_start_addrs(worker, size, tsd);
-}
-
-void thread_addrs_get(u64 *start, u64 *worker, u32 *size, u32 *tsd)
-{
-    *start = thread_start;
-    *worker = worker_start;
-    *size = pthread_size;
-    *tsd = tsd_offset;
-}
+Starts starts;
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
@@ -337,7 +319,7 @@ static Ret thread_create(u64 func, u64 arg, u64 stack, u64 pthread, u32 flags)
     t->sigmask = self->sigmask;
     u32 port = give_right(task, t->self, RIGHT_SEND);
     unlock();
-    c->pc = thread_start;
+    c->pc = starts.start;
     c->x[0] = pthread;
     c->x[1] = port;
     c->x[2] = func;
@@ -345,7 +327,8 @@ static Ret thread_create(u64 func, u64 arg, u64 stack, u64 pthread, u32 flags)
     c->x[4] = stack;
     c->x[5] = (flags & ~0x20000000u) | 0x10000000;
     c->x[31] = stack;
-    c->tpidrro = pthread + tsd_offset;
+    c->tpidrro = pthread + starts.tsd;
+    if (starts.port) *(u64 *)(c->tpidrro + starts.port) = port;
     c->ex_addr = (u64)t;
     HANDLE h = CreateThread(nullptr, 1 << 20, start_thread, c, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) return fail(EAGAIN);
@@ -449,16 +432,16 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 360: return thread_create(a[0], a[1], a[2], a[3], (u32)a[4]);
     case 361: return thread_finish(c, a[0], a[1], (u32)a[2], (u32)a[3]);
     case 366: {
-        u32 tsd = 0;
+        starts = (Starts){a[0], a[1], (u32)a[2], 0, 0};
         if (a[3] && a[4] >= 48) {
             u8 *d = (u8 *)a[3];
             u64 qos = 0x10FF, hint = 0x16F000000000;
-            tsd = rd32(d + 24);
+            starts.tsd = rd32(d + 24);
+            starts.port = rd32(d + 32);
             memcpy(d + 16, &qos, 8);
             memcpy(d + 36, &hint, 8);
             *(u32 *)(d + 44) = 0x100 | 3;
         }
-        thread_addrs(a[0], a[1], (u32)a[2], tsd);
         return ok(0x400000DF);
     }
     case 372: return ok(self->tid);

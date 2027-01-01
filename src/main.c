@@ -34,7 +34,7 @@ static int cmd_undmg(wchar_t **a)
 
 static int cmd_prepare(wchar_t **a)
 {
-    cache_prepare(a[0]);
+    prepare(a[0]);
     return 0;
 }
 

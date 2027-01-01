@@ -28,6 +28,7 @@ typedef struct Note Note;
 typedef struct Kq Kq;
 typedef struct Link Link;
 typedef struct Job Job;
+typedef struct Timer Timer;
 
 struct Port {
     u32 kind, refs, srights, sorights, qlimit, count, seqno, make_count;
@@ -93,6 +94,7 @@ struct Task {
     Note *notes;
     Pool pool;
     u32 control;
+    Timer *timers;
     u8 *args;
     u32 args_size;
     u64 cpu_time, child_time;
@@ -159,11 +161,15 @@ typedef struct {
     alignas(64) volatile u32 lock;
 } Kernel;
 
+typedef struct {
+    u64 start, worker;
+    u32 size, tsd, port;
+} Starts;
+
 #define K ((Kernel *)KERNEL_BASE)
 extern Task *task;
 extern thread_local Thread *self;
-void thread_addrs(u64 start, u64 worker, u32 size, u32 tsd);
-void thread_addrs_get(u64 *start, u64 *worker, u32 *size, u32 *tsd);
+extern Starts starts;
 
 void kernel_open(void);
 Task *task_new(Task *parent);
@@ -187,6 +193,9 @@ Thread *thread_new(Task *t);
 void thread_end(void);
 
 Port *port_new(u32 kind, u64 object);
+Port *timer_new(Task *t);
+u64 timer_arm(Port *p, u64 at);
+u64 port_timers(Task *t);
 void port_ref(Port *p);
 void port_unref(Port *p);
 void port_destroy(Port *p);
@@ -226,6 +235,7 @@ void dump(const Cpu *c);
 void watch_crashes(void);
 void guest_trap(Cpu *c, u64 at);
 const char *call_name(u32 n);
+void prepare(const wchar_t *dir);
 void stop_main(const wchar_t *dir);
 void list_main(const wchar_t *dir);
 void guest_main(const wchar_t *dir);

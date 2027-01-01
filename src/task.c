@@ -23,8 +23,7 @@ struct Job {
     u32 nregions, regions_size;
     Cpu cpu;
     Thread thread;
-    u64 thread_start, worker_start;
-    u32 pthread_size, tsd;
+    Starts starts;
 };
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
@@ -166,6 +165,7 @@ static void begin(Job *j)
     Thread *host = self;
     self = thread_new(task);
     self->wintid = GetCurrentThreadId();
+    self->port = give_right(task, self->self, RIGHT_SEND);
     self->cpu = (u64)&c;
     thread_drop(host);
     unlock();
@@ -189,7 +189,7 @@ static void begin(Job *j)
         self->pthread = j->thread.pthread;
         self->alt_sp = j->thread.alt_sp;
         self->alt_size = j->thread.alt_size;
-        thread_addrs(j->thread_start, j->worker_start, j->pthread_size, j->tsd);
+        starts = j->starts;
         finish(j, 0);
     } else {
         i32 err = run_actions(j->acts, j->flags);
@@ -442,7 +442,7 @@ static Ret do_fork(const Cpu *c)
     j->thread = *self;
     memcpy(t->act, task->act, sizeof t->act);
     strcpy(j->path, task->path);
-    thread_addrs_get(&j->thread_start, &j->worker_start, &j->pthread_size, &j->tsd);
+    j->starts = starts;
     unlock();
     pass_files(j, true);
     u32 cap = max(task->nfds, 1u), pid = t->pid;

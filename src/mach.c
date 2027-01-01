@@ -522,6 +522,25 @@ static u32 locked_trap(u32 n, const u64 *a)
     case 27: return give_right(task, self->self, RIGHT_SEND);
     case 28: return give_right(task, task->self, RIGHT_SEND);
     case 29: return give_right(task, K->host, RIGHT_SEND);
+    case 91: {
+        Port *p = timer_new(task);
+        u32 name = give_right(task, p, RIGHT_RECEIVE);
+        give_right(task, p, RIGHT_SEND);
+        return name;
+    }
+    case 92: case 93: case 94: case 95:
+        if (!(e = entry_of(task, (u32)a[0])) || e->port->kind != PORT_TIMER) return KERN_INVALID_ARGUMENT;
+        if (n == 92) {
+            drop_entry(task, (u32)a[0], RIGHT_SEND, -1);
+            return drop_entry(task, (u32)a[0], RIGHT_RECEIVE, -1);
+        }
+        if (n == 93) timer_arm(e->port, a[1]);
+        else if (n == 95) timer_arm(e->port, a[2]);
+        else {
+            u64 old = timer_arm(e->port, FOREVER);
+            if (a[1]) *(u64 *)a[1] = old;
+        }
+        return 0;
     case 33: return semaphore_signal((u32)a[0], false);
     case 34: return semaphore_signal((u32)a[0], true);
     case 36: return semaphore_wait((u32)a[0], FOREVER);

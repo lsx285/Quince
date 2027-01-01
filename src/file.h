@@ -23,7 +23,7 @@ struct File {
 typedef struct {
     u64 ino, size, alloc, rdev;
     i64 atime, mtime, ctime, btime;
-    u32 mode, nlink, attrs;
+    u32 mode, nlink, attrs, dev;
 } Stat;
 
 File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj);
@@ -60,7 +60,6 @@ Ret pool_call(Cpu *c, u32 n, const u64 *a, bool *known);
 void pool_create(Task *t);
 u32 pool_events(Kq *q, u64 list, u32 room, u64 *top, u32 bucket);
 Ret kq_change(Kq *q, const u64 *changes, u32 n, u32 size, u64 out, u32 nout, u32 *errors);
-void pool_start_addrs(u64 start, u64 size, u32 tsd);
 
 Ret sync_call(u32 n, const u64 *a, bool *known);
 Ret signal_call(Cpu *c, u32 n, const u64 *a, bool *known);

@@ -10,6 +10,7 @@ NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, 
 NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG);
 
 enum { INFO_BASIC = 4, INFO_POSITION = 14, INFO_EOF = 20, INFO_ID_FULL_DIR = 38, INFO_DISPOSITION_EX = 64, INFO_RENAME_EX = 65, INFO_LX_STAT = 70, DIR_BUF = 65536, DEVICE = 0x1000005 };
+#define PREBOOT "System/Volumes/Preboot"
 
 static thread_local File *held[16];
 static thread_local u32 nheld;
@@ -180,6 +181,8 @@ i32 path_at(i32 dir, const char *path, bool follow, char *real)
 static i64 unix_ns(i64 t) { return t ? (t - 116444736000000000) * 100 : 0; }
 static i64 nt_time(const i64 *ts) { return (ts[0] * 1000000000 + ts[1]) / 100 + 116444736000000000; }
 
+static u32 device_of(const char *real) { return DEVICE + !strncmp(real, PREBOOT, sizeof PREBOOT - 1); }
+
 i32 stat_handle(HANDLE h, Stat *s)
 {
     struct {
@@ -195,7 +198,7 @@ i32 stat_handle(HANDLE h, Stat *s)
         CloseHandle(own);
     }
     if (st < 0) return nt_errno(st);
-    *s = (Stat){.ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
+    *s = (Stat){.dev = 0x2000000, .ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
     bool dir = i.attrs & FILE_ATTRIBUTE_DIRECTORY;
     if (i.tag == 0xA000001D) s->mode = S_LNK | 0755;
     else s->mode = i.lx & 4 ? i.mode : dir ? S_DIR | 0755 : S_REG | 0644;
@@ -234,6 +237,7 @@ static i32 stat_real(const char *real, Stat *s)
     HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
     if (!h) return err;
     err = stat_handle(h, s);
+    s->dev = device_of(real);
     NtClose(h);
     return err;
 }
@@ -247,7 +251,11 @@ i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
 
 static i32 stat_file(File *f, Stat *s)
 {
-    if (f->kind == F_FILE || f->kind == F_DIR || f->kind == F_LINK) return stat_handle(f->h, s);
+    if (f->kind == F_FILE || f->kind == F_DIR || f->kind == F_LINK) {
+        i32 err = stat_handle(f->h, s);
+        s->dev = device_of(f->path);
+        return err;
+    }
     device_stat(f->kind, s);
     return 0;
 }
@@ -264,7 +272,7 @@ static void put_stat(const Stat *s, u64 to)
         i32 blksize;
         u32 flags, gen, spare;
         i64 qspare[2];
-    } o = {DEVICE, (u16)s->mode, (u16)s->nlink, s->ino, 501, 20, (u32)s->rdev, 0};
+    } o = {s->dev, (u16)s->mode, (u16)s->nlink, s->ino, 501, 20, (u32)s->rdev, 0};
     const i64 t[4] = {s->atime, s->mtime, s->ctime, s->btime};
     for (u32 i = 0; i < 4; i++) o.t[i * 2] = t[i] / 1000000000, o.t[i * 2 + 1] = t[i] % 1000000000;
     o.size = (i64)s->size;
@@ -664,8 +672,8 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 
     }
     if (common & 0x20000000) PUT(u32, 0);
     if (common & 1) refs[0] = p, p += 8;
-    if (common & 2) PUT(u32, DEVICE);
-    if (common & 4) PUT(u64, DEVICE | 26ull << 32);
+    if (common & 2) PUT(u32, s->dev);
+    if (common & 4) PUT(u64, s->dev | 26ull << 32);
     if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
     if (common & 0x10) PUT(u32, 24);
     if (common & 0x20) PUT(u64, s->ino);
@@ -756,6 +764,12 @@ static Ret attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 bu
     return ok(0);
 }
 
+static Ret path_limit(u32 what)
+{
+    static const u32 v[28] = {0, 32767, 1024, 1024, 255, 1024, 512, 200112, 200112, 255, 0, 0, 1, 1, 1, 1, 4096, 0, 64, 4096, 4096, 4096, 1 << 30, 4096, 1024, 1, 64, 4096};
+    return what && what < countof(v) ? ok(v[what]) : fail(EINVAL);
+}
+
 static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
 {
     File *f = file_get(fd);
@@ -783,7 +797,7 @@ static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
     return ok(count);
 }
 
-static void put_statfs(u64 to)
+static void put_statfs(u64 to, u32 dev)
 {
     ULARGE_INTEGER avail, total, free_;
     wchar_t dir[MAX_PATH];
@@ -791,14 +805,14 @@ static void put_statfs(u64 to)
     GetDiskFreeSpaceExW(dir, &avail, &total, &free_);
     u8 *b = (u8 *)to;
     memset(b, 0, 2168);
-    u32 head[2] = {4096, 1 << 20}, tail[6] = {DEVICE, 26, 0, 26, 0x4000 | 0x1000, 1};
+    u32 head[2] = {4096, 1 << 20}, tail[6] = {dev, 26, 0, 26, dev == DEVICE ? 0x5000 : 0x1000, 1};
     u64 n[5] = {total.QuadPart / 4096, free_.QuadPart / 4096, avail.QuadPart / 4096, 1ull << 32, 1ull << 32};
     memcpy(b, head, 8);
     memcpy(b + 8, n, 40);
     memcpy(b + 48, tail, 24);
     strcpy((char *)b + 72, "apfs");
-    strcpy((char *)b + 88, "/");
-    strcpy((char *)b + 1112, "/dev/disk1s1");
+    strcpy((char *)b + 88, dev == DEVICE ? "/" : "/" PREBOOT);
+    snprintf((char *)b + 1112, 16, "/dev/disk1s%u", dev - DEVICE + 1);
 }
 
 static Ret dup_to(i32 from, i32 to)
@@ -920,6 +934,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 201: return (f = file_get(fd)) ? truncate_handle(f->h, &a[1]) : fail(EBADF);
     case 220: return attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 461: return bulk_attributes(fd, (const u32 *)a[1], a[2], a[3]);
+    case 191: case 192: return path_limit((u32)a[1]);
     case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
     case 221: case 229: case 524: return ok(0);
@@ -932,13 +947,19 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 339: case 343: return (f = file_get(fd)) ? stat_to(stat_file(f, &s), &s, a[1]) : fail(EBADF);
     case 469: case 470: return stat_to(stat_path(fd, p1, !(a[3] & 0x20), &s), &s, a[2]);
     case 344: return read_dir(fd, a[1], a[2], (u64 *)a[3]);
-    case 345: case 346:
-        if (n == 345 && stat_path(AT_FDCWD, p0, true, &s)) return fail(ENOENT);
-        put_statfs(a[1]);
+    case 345: case 346: {
+        if (n == 346 && !(f = file_get(fd))) return fail(EBADF);
+        i32 e = n == 345 ? stat_path(AT_FDCWD, p0, true, &s) : stat_file(f, &s);
+        if (e) return fail(e);
+        put_statfs(a[1], s.dev);
         return ok(0);
-    case 347:
-        if (a[0] && a[1] >= 2168) put_statfs(a[0]);
-        return ok(1);
+    }
+    case 347: {
+        if (!a[0]) return ok(2);
+        u32 i = 0;
+        for (; i < 2 && a[1] >= 2168 * (i + 1ull); i++) put_statfs(a[0] + i * 2168ull, DEVICE + i);
+        return ok(i);
+    }
     }
     *known = false;
     return fail(ENOSYS);

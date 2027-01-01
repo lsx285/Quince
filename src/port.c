@@ -1,5 +1,14 @@
 #include "file.h"
 
+struct Timer {
+    Timer *next;
+    Port *port;
+    Task *task;
+    u64 at;
+};
+
+static void timer_free(Timer *m);
+
 Port *port_new(u32 kind, u64 object)
 {
     Port *p = kalloc(sizeof *p);
@@ -243,6 +252,7 @@ void port_destroy(Port *p)
     wake_all(p);
     wake_all(&p->qlimit);
     if (p->kind == PORT_FILE && p->object) file_drop((File *)p->object), p->object = 0;
+    if (p->kind == PORT_TIMER && p->object) timer_free((Timer *)p->object), p->object = 0;
     if (p->no_senders) {
         Port *to = p->no_senders;
         p->no_senders = nullptr;
@@ -411,4 +421,45 @@ void names_free(Task *t)
     kfree(t->names, t->cap * sizeof *t->names);
     t->names = nullptr;
     t->cap = 0;
+}
+
+Port *timer_new(Task *t)
+{
+    Timer *m = kalloc(sizeof *m);
+    m->port = port_new(PORT_TIMER, (u64)m);
+    m->at = FOREVER;
+    m->task = t;
+    m->next = t->timers;
+    t->timers = m;
+    return m->port;
+}
+
+static void timer_free(Timer *m)
+{
+    Timer **p = &m->task->timers;
+    while (*p != m) p = &(*p)->next;
+    *p = m->next;
+    kfree(m, sizeof *m);
+}
+
+u64 timer_arm(Port *p, u64 at)
+{
+    Timer *m = (Timer *)p->object;
+    u64 old = m->at;
+    m->at = at;
+    if (at != FOREVER) wake_all(&m->task->control);
+    return old == FOREVER ? 0 : old;
+}
+
+u64 port_timers(Task *t)
+{
+    u64 next = FOREVER, now = mach_time();
+    for (Timer *m = t->timers; m; m = m->next) {
+        if (m->at <= now) {
+            m->at = FOREVER;
+            if (!m->port->head) msg_post(m->port, msg_new(48, 0));
+        }
+        next = min(next, m->at);
+    }
+    return next;
 }

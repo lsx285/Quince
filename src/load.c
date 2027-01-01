@@ -248,7 +248,7 @@ i32 load_process(const char *path, char **argv, char **envp, Image *out)
     APPLE("executable_cdhash=%016llx%016llx%08x", r[4], r[5], (u32)r[0]);
     APPLE("executable_boothash=%016llx%016llx%08x", r[5], r[4], (u32)r[1]);
     APPLE("security_config=0x0");
-    APPLE("th_port=0x203");
+    APPLE("th_port=0x%x", self->port);
     u64 top = sp;
     for (u32 i = ec; i--;) envs[i] = push_str(&sp, envp[i]);
     for (u32 i = ac; i--;) argp[i] = push_str(&sp, argv[i]);

@@ -574,7 +574,8 @@ static u64 run_timers(Kq *q)
 
 u64 pool_timers(Task *t)
 {
-    u64 next = t->pool.kq ? run_timers(t->pool.kq) : FOREVER;
+    u64 next = port_timers(t);
+    if (t->pool.kq) next = min(next, run_timers(t->pool.kq));
     for (Kq *q = t->pool.loops; q; q = q->next) next = min(next, run_timers(q));
     return next;
 }

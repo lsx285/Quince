@@ -5,18 +5,8 @@ enum {
     MANAGER_NOTE = 0x02000000, GUARD = PAGE, STACK = 512 << 10, OFFSET = 12 << 10, LIST = 16 * 72, MAX_WORKERS = 512, EXIT_EVENTS = -1,
 };
 
-static u64 worker_start, pthread_size;
-static u32 tsd_offset;
-
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
-
-void pool_start_addrs(u64 start, u64 size, u32 tsd)
-{
-    worker_start = start;
-    pthread_size = size;
-    tsd_offset = tsd;
-}
 
 static u32 cpus(void)
 {
@@ -152,8 +142,8 @@ static void enter(Cpu *c, Thread *h, u64 errors)
     c->x[4] = flags;
     c->x[5] = (u32)n;
     c->x[31] = top & ~15ull;
-    c->tpidrro = self_at + tsd_offset;
-    c->pc = worker_start;
+    c->tpidrro = self_at + starts.tsd;
+    c->pc = starts.worker;
     h->pthread = self_at;
 }
 
@@ -209,10 +199,10 @@ static DWORD WINAPI worker(void *arg)
 void pool_create(Task *t)
 {
     (void)t;
-    u64 stack = vm_map(0, GUARD + STACK + OFFSET + pthread_size, PROT_R | PROT_W, 0, nullptr, 0, 0, 30);
+    u64 stack = vm_map(0, GUARD + STACK + OFFSET + starts.size, PROT_R | PROT_W, 0, nullptr, 0, 0, 30);
     if (!stack) die("out of memory for worker threads");
     vm_protect(stack, GUARD, 0);
-    vm_touch((void *)(stack + STACK), GUARD + OFFSET + pthread_size);
+    vm_touch((void *)(stack + STACK), GUARD + OFFSET + starts.size);
     Cpu *c = _aligned_malloc(sizeof *c, 64);
     memset(c, 0, sizeof *c);
     c->ex_addr = stack;

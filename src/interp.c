@@ -236,46 +236,48 @@ static bool dp_reg(Cpu *c, u32 i)
     return false;
 }
 
+#define AT(a) ((a) & 0xFFFFFFFFFFFFFF)
+
 static u64 load(u64 a, u32 sz)
 {
     switch (sz) {
-    case 0: return *(volatile u8 *)a;
-    case 1: return *(volatile u16 *)a;
-    case 2: return *(volatile u32 *)a;
-    default: return *(volatile u64 *)a;
+    case 0: return *(volatile u8 *)AT(a);
+    case 1: return *(volatile u16 *)AT(a);
+    case 2: return *(volatile u32 *)AT(a);
+    default: return *(volatile u64 *)AT(a);
     }
 }
 
 static void store(u64 a, u32 sz, u64 v)
 {
     switch (sz) {
-    case 0: *(volatile u8 *)a = (u8)v; break;
-    case 1: *(volatile u16 *)a = (u16)v; break;
-    case 2: *(volatile u32 *)a = (u32)v; break;
-    default: *(volatile u64 *)a = v;
+    case 0: *(volatile u8 *)AT(a) = (u8)v; break;
+    case 1: *(volatile u16 *)AT(a) = (u16)v; break;
+    case 2: *(volatile u32 *)AT(a) = (u32)v; break;
+    default: *(volatile u64 *)AT(a) = v;
     }
 }
 
 static u64 cas(u64 a, u32 sz, u64 old, u64 new)
 {
     switch (sz) {
-    case 0: return (u8)_InterlockedCompareExchange8((char *)a, (char)new, (char)old);
-    case 1: return (u16)_InterlockedCompareExchange16((short *)a, (short)new, (short)old);
-    case 2: return (u32)_InterlockedCompareExchange((long *)a, (long)new, (long)old);
-    default: return (u64)_InterlockedCompareExchange64((i64 *)a, (i64)new, (i64)old);
+    case 0: return (u8)_InterlockedCompareExchange8((char *)AT(a), (char)new, (char)old);
+    case 1: return (u16)_InterlockedCompareExchange16((short *)AT(a), (short)new, (short)old);
+    case 2: return (u32)_InterlockedCompareExchange((long *)AT(a), (long)new, (long)old);
+    default: return (u64)_InterlockedCompareExchange64((i64 *)AT(a), (i64)new, (i64)old);
     }
 }
 
 static void vload(Cpu *c, u32 r, u64 a, u32 lg)
 {
     V v = {};
-    memcpy(&v, (void *)a, 1u << lg);
+    memcpy(&v, (void *)AT(a), 1u << lg);
     c->v[r] = v;
 }
 
 static void vstore(Cpu *c, u32 r, u64 a, u32 lg)
 {
-    memcpy((void *)a, &c->v[r], 1u << lg);
+    memcpy((void *)AT(a), &c->v[r], 1u << lg);
 }
 
 static bool mem_exclusive(Cpu *c, u32 i)
@@ -301,7 +303,7 @@ static bool mem_exclusive(Cpu *c, u32 i)
         u64 old[2], new[2];
         if (sz) {
             old[0] = zr(c, rs), old[1] = zr(c, rs + 1), new[0] = zr(c, rt), new[1] = zr(c, rt + 1);
-            _InterlockedCompareExchange128((i64 *)a, (i64)new[1], (i64)new[0], (i64 *)old);
+            _InterlockedCompareExchange128((i64 *)AT(a), (i64)new[1], (i64)new[0], (i64 *)old);
             set_zr(c, rs, old[0]);
             set_zr(c, rs + 1, old[1]);
         } else {
@@ -322,7 +324,7 @@ static bool mem_exclusive(Cpu *c, u32 i)
             set_zr(c, t2, v >> 32);
         } else {
             i64 v[2] = {};
-            _InterlockedCompareExchange128((i64 *)a, 0, 0, v);
+            _InterlockedCompareExchange128((i64 *)AT(a), 0, 0, v);
             set_zr(c, rt, c->ex_val[0] = (u64)v[0]);
             set_zr(c, t2, c->ex_val[1] = (u64)v[1]);
         }
@@ -332,7 +334,7 @@ static bool mem_exclusive(Cpu *c, u32 i)
     if (ok) {
         if (!o1) ok = cas(a, sz, c->ex_val[0], zr(c, rt)) == c->ex_val[0];
         else if (sz == 2) ok = cas(a, 3, c->ex_val[0], (u32)zr(c, rt) | zr(c, t2) << 32) == c->ex_val[0];
-        else ok = _InterlockedCompareExchange128((i64 *)a, (i64)zr(c, t2), (i64)zr(c, rt), (i64 *)c->ex_val);
+        else ok = _InterlockedCompareExchange128((i64 *)AT(a), (i64)zr(c, t2), (i64)zr(c, rt), (i64 *)c->ex_val);
     }
     c->ex_addr = ~0ull;
     set_zr(c, rs, !ok);
@@ -390,8 +392,8 @@ static bool mem_simd_struct(Cpu *c, u32 i)
             if (!l) for (u32 k = 0; k < n; k++) t[k] = c->v[(rt + k) & 31];
             for (u32 e = 0; e < lanes; e++)
                 for (u32 k = 0; k < n; k++, a += 1u << sz) {
-                    if (l) memcpy(&t[k].b[e << sz], (void *)a, 1u << sz);
-                    else memcpy((void *)a, &t[k].b[e << sz], 1u << sz);
+                    if (l) memcpy(&t[k].b[e << sz], (void *)AT(a), 1u << sz);
+                    else memcpy((void *)AT(a), &t[k].b[e << sz], 1u << sz);
                 }
             if (l) for (u32 k = 0; k < n; k++) c->v[(rt + k) & 31] = t[k];
         }
@@ -401,7 +403,7 @@ static bool mem_simd_struct(Cpu *c, u32 i)
             if (!l) return false;
             for (u32 k = 0; k < n; k++, a += 1u << sz) {
                 V v = {};
-                for (u32 j = 0; j < (q ? 16u : 8u) >> sz; j++) memcpy(&v.b[j << sz], (void *)a, 1u << sz);
+                for (u32 j = 0; j < (q ? 16u : 8u) >> sz; j++) memcpy(&v.b[j << sz], (void *)AT(a), 1u << sz);
                 c->v[(rt + k) & 31] = v;
             }
         } else {
@@ -409,8 +411,8 @@ static bool mem_simd_struct(Cpu *c, u32 i)
             else e = (q << 3 | s << 2 | sz) >> lg;
             for (u32 k = 0; k < n; k++, a += 1u << lg) {
                 V *v = &c->v[(rt + k) & 31];
-                if (l) memcpy(&v->b[e << lg], (void *)a, 1u << lg);
-                else memcpy((void *)a, &v->b[e << lg], 1u << lg);
+                if (l) memcpy(&v->b[e << lg], (void *)AT(a), 1u << lg);
+                else memcpy((void *)AT(a), &v->b[e << lg], 1u << lg);
             }
         }
     }
