@@ -130,7 +130,7 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
         tracef("[%u] bad pointer %llx in call %d, host %llx\n", task->pid, r->ExceptionInformation[1], self->number, (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    tracef("fault %lx at %llx, host %llx\n", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
+    tracef("[%u] %s: fault %lx at %llx, host %llx\n", task ? task->pid : 0, task ? task->path : "", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
     if (current) dump(current);
     if (self) unlock_if_held(), task_exit(11);
     TerminateProcess(GetCurrentProcess(), 139);

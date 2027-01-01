@@ -1,6 +1,6 @@
 #include "file.h"
 
-enum { MSG_PEEK = 2, MSG_WAITALL = 0x40, MSG_DONTWAIT = 0x80, SIGPIPE = 13, ROOM = 65536 };
+enum { PF_SYSTEM = 32, SYSPROTO_EVENT = 1, MSG_PEEK = 2, MSG_WAITALL = 0x40, MSG_DONTWAIT = 0x80, SIGPIPE = 13, ROOM = 65536 };
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
@@ -459,9 +459,10 @@ Ret sock_call(u32 n, const u64 *a, bool *known)
     File *f;
     switch (n) {
     case 97:
-        if (a[0] != 1 && a[0] != 2 && a[0] != 30) return fail(EAFNOSUPPORT);
+        bool events = a[0] == PF_SYSTEM && a[2] == SYSPROTO_EVENT;
+        if (a[0] != 1 && a[0] != 2 && a[0] != 30 && !events) return fail(EAFNOSUPPORT);
         lock();
-        Sock *s = sock_new(a[1] == 2 ? SOCK_DGRAM : SOCK_STREAM);
+        Sock *s = sock_new(a[1] == 2 || events ? SOCK_DGRAM : SOCK_STREAM);
         unlock();
         return new_fd(s, F_SOCKET, 2);
     case 135: {

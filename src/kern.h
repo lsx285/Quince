@@ -320,6 +320,7 @@ struct Sock {
     char name[108];
 };
 
+enum : u32 { NOTE_EXEC = 0x20000000, NOTE_FORK = 0x40000000, NOTE_EXIT = 0x80000000 };
 void notes_fire(Note *list, u32 hint);
 void poll_wake(void);
 void note_detach_all(Note **list);

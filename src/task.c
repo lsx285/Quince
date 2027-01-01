@@ -155,6 +155,7 @@ static void take_over(Job *j)
     o->notes = nullptr;
     o->state = TASK_GONE;
     o->pid = 0;
+    notes_fire(t->notes, NOTE_EXEC);
     unlock();
 }
 
@@ -474,6 +475,7 @@ static Ret do_fork(const Cpu *c)
     while (!j->done) sleep_on(j, FOREVER);
     self->sigmask = mask_;
     job_free(j, cap);
+    notes_fire(task->notes, NOTE_FORK);
     unlock();
     return ok(pid);
 }
@@ -945,6 +947,30 @@ static void print_queue(const Kq *q, const char *kind)
     for (const Note *n = q->head; n; n = n->active_next) printf("        event %d of %llx flags %x qos %x%s\n", n->filter, n->ident, n->flags, n->qos, n->off ? " off" : "");
 }
 
+static void print_carrier(const Port *p)
+{
+    for (Task *t = K->tasks; t; t = t->next)
+        for (u32 i = 1; t->names && i < t->cap; i++) {
+            Port *q = t->names[i].port;
+            if (q == p && t->names[i].bits & RIGHT_ONCE) printf("        reply right held by %u %s\n", t->pid, strrchr(t->path, '/') + 1);
+            if (!q || !(t->names[i].bits & RIGHT_RECEIVE)) continue;
+            for (Msg *m = q->head; m; m = m->next) {
+                if ((m->remote == p || m->local == p)) printf("        reply right in a message to port %p of %u %s, %u queued\n", q, t->pid, strrchr(t->path, '/') + 1, q->count);
+                for (u32 k = 0; k < m->ndesc; k++)
+                    if (m->desc[k].port == p) printf("        carried by a message to port %p of %u %s, %u queued, %s, %s%s\n", q, t->pid, strrchr(t->path, '/') + 1, q->count, q->sets ? "in a set" : "no set", q->notes ? "watched" : "not watched", q->notes && q->notes->off ? " but off" : "");
+            }
+        }
+}
+
+static void print_peer(Task *t, u32 to, u32 reply)
+{
+    Entry *e = entry_of(t, to), *r = entry_of(t, reply);
+    if (e) printf("        sent to port %p of %u, %u queued%s\n", e->port, e->port->receiver ? e->port->receiver->pid : 0, e->port->count, e->port->dead ? ", dead" : "");
+    if (e && !e->port->receiver) print_carrier(e->port);
+    if (r) printf("        reply port %p kind %u has %u send, %u send-once rights, %u queued\n", r->port, r->port->kind, r->port->srights, r->port->sorights, r->port->count);
+    if (r && r->port->sorights) print_carrier(r->port);
+}
+
 void list_main(const wchar_t *dir)
 {
     vfs_init(dir);
@@ -958,6 +984,7 @@ void list_main(const wchar_t *dir)
             printf("    thread %llu win %u waits for %p mask %x in %s %d", h->tid, h->wintid, h->chan, h->sigmask, h->number < 0 ? "trap" : call_name((u32)h->number), h->number);
             for (u32 i = 0; i < countof(h->call); i++) printf(" %llx", h->call[i]);
             putchar('\n');
+            if (h->chan && h->number == -47) print_peer(t, (u32)h->call[3], (u32)(h->call[5] >> 32));
             if (p) print_stack(p, h->cpu, h->chan ? 0 : h->wintid);
         }
         if (p) CloseHandle(p);

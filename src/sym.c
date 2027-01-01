@@ -1,5 +1,7 @@
 #include "kern.h"
 
+#define SIMULATOR_CACHE 0x1C0000000ull
+
 typedef struct {
     u64 best;
     char *name;
@@ -19,6 +21,7 @@ static void scan(const u8 *list, u32 n, const char *strings, u64 slide, u64 at, 
 static bool in_image(u64 base, u64 at, Hit *hit)
 {
     const u8 *h = (const u8 *)base, *c = h + 32, *symtab = nullptr;
+    if (rd32(h) != 0xFEEDFACF) return false;
     u64 text = 0, size = 0, link = 0, link_off = 0;
     for (u32 i = 0; i < rd32(h + 16); i++, c += rd32(c + 4)) {
         if (rd32(c) == 2) symtab = c;
@@ -42,8 +45,9 @@ void symbol(u64 at, char *out, size_t cap)
     *out = 0;
     Region r;
     if (!vm_query(at, &r) || r.start > at) return;
-    if (at >= cache_base && at < cache_base + 0x180000000) {
-        const u8 *h = (const u8 *)cache_base;
+    u64 cache = at >= SIMULATOR_CACHE && !memcmp((void *)SIMULATOR_CACHE, "dyld_v1", 7) ? SIMULATOR_CACHE : cache_base;
+    if (at >= cache && at < cache + 0x180000000) {
+        const u8 *h = (const u8 *)cache;
         for (u32 i = 0; i < rd32(h + 0x1C4); i++) {
             const u8 *e = h + rd32(h + 0x1C0) + i * 32;
             if (!in_image(rd64(e), at, &hit)) continue;

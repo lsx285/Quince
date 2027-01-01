@@ -317,8 +317,7 @@ static i32 carry(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
     case MAKE_ONCE:
         if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;
         port_ref(p);
-        p->make_count++;
-        if (disposition == MAKE_SEND) p->srights++;
+        if (disposition == MAKE_SEND) p->make_count++, p->srights++;
         else p->sorights++;
         *carried = disposition == MAKE_SEND ? MOVE_SEND : MOVE_ONCE;
         return 0;

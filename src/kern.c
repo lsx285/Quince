@@ -339,7 +339,7 @@ void task_cleanup(Task *t, u32 status)
         }
     t->status = status;
     t->state = TASK_ZOMBIE;
-    notes_fire(t->notes, 0x80000000);
+    notes_fire(t->notes, NOTE_EXIT);
     note_detach_all(&t->notes);
     wake_all(&t->status);
     if (t->parent) {

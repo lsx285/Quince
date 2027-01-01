@@ -373,6 +373,18 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
 {
     u32 a = arg32(c, 0);
     switch (id) {
+    case 3603: {
+        if (a != 6) return KERN_INVALID_ARGUMENT;
+        if (t->task != task || (t != self && !t->chan)) return KERN_FAILURE;
+        const Cpu *cpu = (const Cpu *)t->cpu;
+        u64 state[34];
+        memcpy(state, cpu->x, sizeof cpu->x);
+        state[32] = cpu->pc;
+        state[33] = cpu->nzcv;
+        put32(c, 68);
+        put(c, state, sizeof state);
+        return 0;
+    }
     case 3605:
         if (t != self) return KERN_NOT_SUPPORTED;
         t->suspended++;

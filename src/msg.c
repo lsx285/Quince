@@ -17,8 +17,6 @@ Msg *msg_new(u32 size, u32 ndesc)
     m->cap = cap;
     m->size = size;
     m->ndesc = ndesc;
-    m->pid = task ? task->pid : 0;
-    if (task) m->cred = task->cred;
     if (ndesc) {
         m->desc = kalloc(ndesc * sizeof *m->desc);
         memcpy(m->body, &ndesc, 4);
@@ -154,6 +152,8 @@ static u32 send(const MsgArgs *a)
     Msg *m = msg_new(a->send_size, a->bits & COMPLEX ? a->ndesc : 0);
     memcpy(m->body, (const u8 *)a->data + HEADER, a->send_size - HEADER);
     m->id = a->id;
+    m->pid = task->pid;
+    m->cred = task->cred;
     if (a->aux_size > 8) {
         m->aux_size = a->aux_size;
         m->aux = kalloc(a->aux_size);
@@ -188,8 +188,6 @@ static u32 send(const MsgArgs *a)
             return 0;
         }
         r->id = a->id + 100;
-        r->pid = 0;
-        r->cred = (Cred){};
         r->remote = to;
         r->remote_type = type;
         msg_post(to, r);

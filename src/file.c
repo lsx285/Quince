@@ -742,7 +742,7 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
         return ok(0);
     }
     if ((cmd >> 8 & 0xFF) == 's' && !strcmp(f->path, "fsevents")) return ok(0);
-    if (f->kind != F_TTY && cmd != 0x8004667E && cmd != 0x20006601 && cmd != 0x20006602) return fail(ENOTTY);
+    if (f->kind != F_TTY && cmd != 0x8004667E && cmd != 0x20006601 && cmd != 0x20006602 && cmd != 0x800C6502) return fail(ENOTTY);
     switch (cmd) {
     case 0x40087468: {
         CONSOLE_SCREEN_BUFFER_INFO i;
@@ -756,7 +756,7 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
         memcpy((void *)arg, t, 72);
         return ok(0);
     }
-    case 0x80487414: case 0x80487415: case 0x80487416: case 0x20006601: case 0x20006602: return ok(0);
+    case 0x80487414: case 0x80487415: case 0x80487416: case 0x20006601: case 0x20006602: case 0x800C6502: return ok(0);
     case 0x8004667E: f->flags = *(u32 *)arg ? f->flags | O_NONBLOCK : f->flags & ~O_NONBLOCK; return ok(0);
     case 0x40047477: *(u32 *)arg = task->pid; return ok(0);
     case 0x80047476: return ok(0);
@@ -776,6 +776,16 @@ static u32 entry_count(const char *real)
         for (u32 at = 0, next = 1; next; at += next, n++) next = rd32(buf + at);
     NtClose(h);
     return n > 2 ? n - 2 : 0;
+}
+
+static u64 parent_of(const char *real)
+{
+    char up[1024];
+    Stat s;
+    strcpy(up, real);
+    char *slash = strrchr(up, '/');
+    *(slash ? slash : up) = 0;
+    return *real && !stat_real(up, &s) ? s.ino : 1;
 }
 
 static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32 opts, u8 *tmp)
@@ -805,7 +815,8 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
     if (common & 0x10) PUT(u32, 24);
     if (common & 0x20) PUT(u64, s->ino);
     if (common & 0x40) PUT(u64, s->ino);
-    if (common & 0x80) PUT(u64, 2);
+    u64 parent = common & 0x4000080 ? parent_of(real) : 0;
+    if (common & 0x80) PUT(u64, parent);
     if (common & 0x100) PUT(u32, 0x7E);
     const i64 t[4] = {s->btime, s->mtime, s->ctime, s->atime};
     for (u32 i = 0; i < 4; i++)
@@ -826,7 +837,7 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
     if (common & 0x800000) memset(p, 0, 16), p += 16;
     if (common & 0x1000000) memset(p, 0, 16), p += 16;
     if (common & 0x2000000) PUT(u64, s->ino);
-    if (common & 0x4000000) PUT(u64, 2);
+    if (common & 0x4000000) PUT(u64, parent);
     if (common & 0x8000000) REF(full);
     if (common & 0x10000000) {
         PUT(i64, s->btime / 1000000000);
@@ -841,6 +852,7 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
         if (vol & 4) PUT(u64, 1ull << 40);
         if (vol & 8) PUT(u64, 1ull << 39);
         if (vol & 0x10) PUT(u64, 1ull << 39);
+        if (vol & 0x800000) PUT(u64, 1ull << 39);
         if (vol & 0x20) PUT(u64, 4096);
         if (vol & 0x40) PUT(u64, 4096);
         if (vol & 0x80) PUT(u32, 1 << 20);
@@ -856,17 +868,17 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
         if (vol & 0x20000) memcpy(p, cap, 32), p += 32;
         if (vol & 0x40000) memcpy(p, "QuinceRootVolume", 16), p += 16;
         if (vol & 0x80000) PUT(u32, 0);
-        if (vol & 0x100000) REF("apfs");
-        if (vol & 0x200000) PUT(u32, 0);
-        if (vol & 0x800000) PUT(u64, 1ull << 39);
         if (vol & 0x10000000) PUT(u64, 0);
         if (vol & 0x20000000) PUT(u64, 0);
         if (vol & 0x40000000) memcpy(p, sets, 40), p += 40;
+        if (vol & 0x100000) REF("apfs");
+        if (vol & 0x200000) PUT(u32, 0);
+        if (vol & 0x400000) PUT(u32, 0);
     }
     if (dir || all) {
         if (dirs & 1) PUT(u32, s->nlink);
         if (dirs & 2) PUT(u32, dir ? entry_count(real) : 0);
-        if (dirs & 4) PUT(u32, 0);
+        if (dirs & 4) PUT(u32, !*real);
         if (dirs & 8) PUT(u64, s->alloc);
         if (dirs & 0x10) PUT(u32, 4096);
         if (dirs & 0x20) PUT(u64, s->size);

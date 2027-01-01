@@ -8,6 +8,7 @@ typedef struct {
 } Unit;
 
 enum { CHUNK = 1 << 20, RETURNS = 256 << 10, GRAIN = 1 << 16 };
+#define TABLES (TABLE_END + (TABLE_END >> 11))
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static u8 *const base = (u8 *)(CODE_BASE - CODE_SIZE);
@@ -17,7 +18,7 @@ static u32 unit_count, unit_cap, *marks, mark_count, mark_cap;
 static Jump *links;
 static u32 link_count, link_cap;
 static u8 pages[TABLE_END / PAGE / 8];
-static u8 tagged[TABLE_END >> 11];
+static u8 *const tagged = (u8 *)(CODE_BASE + TABLE_END);
 static u64 page_lo = ~0ull, page_hi;
 
 static i32 *slot(u64 pc) { return (i32 *)(CODE_BASE + pc); }
@@ -175,7 +176,7 @@ static u8 *on_link(Cpu *c)
 static void start(void)
 {
     u8 *(*const fn[THUNKS])(Cpu *) = {[T_MISS] = resume, [T_STEP] = on_step, [T_SVC] = on_svc, [T_POLL] = on_poll, [T_LINK] = on_link, [T_RETRY] = on_retry};
-    if (!VirtualAlloc(base, CODE_SIZE, MEM_RESERVE, PAGE_EXECUTE_READWRITE) || !VirtualAlloc((void *)CODE_BASE, TABLE_END, MEM_RESERVE, PAGE_READWRITE)
+    if (!VirtualAlloc(base, CODE_SIZE, MEM_RESERVE, PAGE_EXECUTE_READWRITE) || !VirtualAlloc((void *)CODE_BASE, TABLES, MEM_RESERVE, PAGE_READWRITE)
         || !VirtualAlloc((void *)CODE_BASE, 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE) || !VirtualAlloc(base, CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
         die("cannot reserve the code cache (%lu)", GetLastError());
     ready = base + CHUNK;
@@ -206,7 +207,7 @@ bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c)
     u64 fault = r->ExceptionInformation[1];
     bool memory = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
     if (!memory && r->ExceptionCode != (DWORD)EXCEPTION_FLT_INVALID_OPERATION && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_TRAPS && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_FAULTS) return false;
-    if (memory && fault - CODE_BASE < TABLE_END) return VirtualAlloc((void *)(fault & ~(u64)(GRAIN - 1)), GRAIN, MEM_COMMIT, PAGE_READWRITE);
+    if (memory && fault - CODE_BASE < TABLES) return VirtualAlloc((void *)(fault & ~(u64)(GRAIN - 1)), GRAIN, MEM_COMMIT, PAGE_READWRITE);
     if (!c || x->Rip - (u64)base >= CODE_SIZE) return false;
     if (x->Rip < (u64)units_from) {
         if (x->Rcx != CODE_BASE) return false;

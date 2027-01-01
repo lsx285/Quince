@@ -15,7 +15,7 @@ static SRWLOCK lock = SRWLOCK_INIT;
 
 static DWORD win_prot(u32 prot, u32 kind)
 {
-    if (prot & PROT_W) return kind == R_FILE ? PAGE_WRITECOPY : PAGE_READWRITE;
+    if (prot & PROT_W) return kind == R_FILE ? PAGE_READONLY : PAGE_READWRITE;
     return prot ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
@@ -85,8 +85,8 @@ static bool back(Region *r)
     if (r->kind == R_ANON || r->kind == R_LAZY)
         p = VirtualAlloc2(me, at, size, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | (r->kind == R_ANON ? MEM_COMMIT : 0), win_prot(r->prot, r->kind), nullptr, 0);
     else
-        p = MapViewOfFile3(r->section, me, at, r->off, size, MEM_REPLACE_PLACEHOLDER, r->kind == R_FILE ? PAGE_WRITECOPY : PAGE_READWRITE, nullptr, 0);
-    if (p && r->kind >= R_FILE && r->prot != (PROT_R | PROT_W)) {
+        p = MapViewOfFile3(r->section, me, at, r->off, size, MEM_REPLACE_PLACEHOLDER, r->kind == R_FILE ? PAGE_READONLY : PAGE_READWRITE, nullptr, 0);
+    if (p && (r->kind == R_FILE ? !r->prot : r->kind == R_SHARED && r->prot != (PROT_R | PROT_W))) {
         DWORD old;
         VirtualProtect(at, size, win_prot(r->prot, r->kind), &old);
     }
@@ -333,11 +333,12 @@ bool vm_fault(u64 at, bool write)
     if (i < count && regions[i].start <= at && regions[i].prot & (write ? PROT_W : PROT_R | PROT_W)) {
         MEMORY_BASIC_INFORMATION m;
         VirtualQuery((void *)at, &m, sizeof m);
+        u64 a = max(at & ~0xFFFFull, max(regions[i].start, (u64)m.BaseAddress)), e = min((at & ~0xFFFFull) + 0x10000, min(regions[i].end, (u64)m.BaseAddress + m.RegionSize));
         if (m.State == MEM_RESERVE) {
-            u64 a = max(at & ~0xFFFFull, regions[i].start), e = min((at & ~0xFFFFull) + 0x10000, regions[i].end);
-            a = max(a, (u64)m.BaseAddress);
-            e = min(e, (u64)m.BaseAddress + m.RegionSize);
             ok = VirtualAlloc((void *)a, e - a, MEM_COMMIT, win_prot(regions[i].prot, R_LAZY));
+        } else if (write && regions[i].kind == R_FILE && m.Protect == PAGE_READONLY) {
+            DWORD old;
+            ok = VirtualProtect((void *)a, e - a, PAGE_WRITECOPY, &old);
         } else {
             ok = m.State == MEM_COMMIT && m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | (write ? 0 : PAGE_READONLY));
         }
@@ -393,9 +394,9 @@ void vm_touch(const void *p, u64 size)
     MEMORY_BASIC_INFORMATION m;
     while (at < e && VirtualQuery((void *)at, &m, sizeof m)) {
         u64 to = (u64)m.BaseAddress + m.RegionSize;
-        if (m.State == MEM_RESERVE) {
+        if (m.State == MEM_RESERVE || (m.Type == MEM_MAPPED && m.Protect == PAGE_READONLY)) {
             to = min(to, (at & ~0xFFFFull) + 0x10000);
-            if (!vm_fault(at, false)) return;
+            if (!vm_fault(at, m.State != MEM_RESERVE) && m.State == MEM_RESERVE) return;
         }
         at = to;
     }
@@ -408,7 +409,7 @@ bool vm_zero(u64 at, u64 size)
     while (at < e && VirtualQuery((void *)at, &m, sizeof m)) {
         u64 to = min(e, (u64)m.BaseAddress + m.RegionSize);
         if (m.State == MEM_COMMIT) {
-            if (!(m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY))) return false;
+            if (!(m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) && !vm_fault(at, true)) return false;
             memset((void *)at, 0, to - at);
         }
         at = to;

@@ -55,7 +55,7 @@ void notes_fire(Note *list, u32 hint)
     for (Note *n = list, *next; n; n = next) {
         next = n->peer;
         if (n->filter == PROCS || n->filter == VNODE) {
-            u32 hits = hint & (n->fflags | (n->fflags & 0x84000000 ? hint & 0x80000000 : 0));
+            u32 hits = hint & (n->fflags | (n->fflags & 0x84000000 ? hint & NOTE_EXIT : 0));
             if (!hits) continue;
             n->hits |= hits;
         } else if (n->filter == SIGNAL) {
@@ -227,7 +227,7 @@ static i32 attach(Note *n, const Event *e)
         if (!t || t->state == TASK_GONE) return ESRCH;
         n->obj = t;
         if (t->state == TASK_ZOMBIE) {
-            n->hits = 0x80000000;
+            n->hits = NOTE_EXIT;
             activate(n);
         }
         break;
@@ -467,7 +467,7 @@ static bool collect(Note *n, Event *e, Space *sp)
     case PROCS:
         if (!n->hits) return false;
         e->fflags = n->hits;
-        if (n->hits & 0x80000000) {
+        if (n->hits & NOTE_EXIT) {
             e->flags |= END | ONESHOT;
             Task *t = task_find((u32)n->ident);
             if (t && n->fflags & 0x04000000) e->data = t->status, e->fflags |= 0x04000000;
