@@ -5,11 +5,6 @@ enum { MEM_CREATE = 0x20000 };
 
 static u32 map_flags(u32 flags) { return (flags & 1 ? 0 : VM_FIXED) | (flags & 0x4000 ? VM_OVERWRITE : 0); }
 
-typedef struct {
-    HANDLE section;
-    u64 off, size;
-} Memory;
-
 struct Remote {
     Remote *next;
     Call call;
@@ -18,15 +13,26 @@ struct Remote {
     u8 out[256];
 };
 
-void memory_free(Port *p)
+Memory *memory_new(u64 at, u64 size)
 {
-    Memory *m = (Memory *)p->object;
-    DuplicateHandle(server(), m->section, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
-    kfree(m, sizeof *m);
-    p->object = 0;
+    Memory m = {.size = page_up(at + size) - page_down(at)};
+    HANDLE s = at ? vm_share(page_down(at), m.size, &m.off) : CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(m.size >> 32), (DWORD)m.size, nullptr);
+    if (!s) return nullptr;
+    bool ok = DuplicateHandle(GetCurrentProcess(), s, server(), &m.section, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!at) CloseHandle(s);
+    if (!ok) return nullptr;
+    Memory *o = kalloc(sizeof *o);
+    *o = m;
+    return o;
 }
 
-static u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy)
+void memory_free(Memory *m)
+{
+    DuplicateHandle(server(), m->section, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    kfree(m, sizeof *m);
+}
+
+u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy)
 {
     HANDLE s;
     if (!size || off > m->size || page_up(size) > m->size - off || off & (PAGE - 1)) return KERN_INVALID_ARGUMENT;
@@ -42,18 +48,11 @@ static u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u
 
 static u32 make_entry(Call *c, u64 size, u64 off, u32 perm)
 {
-    HANDLE s;
-    Memory m = {.size = page_up(off + size) - page_down(off)};
     if (c->m->ndesc && c->m->desc[0].port) return KERN_NOT_SUPPORTED;
     if (!size) return KERN_INVALID_ARGUMENT;
-    if (perm & MEM_CREATE) s = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(m.size >> 32), (DWORD)m.size, nullptr);
-    else s = vm_share(page_down(off), m.size, &m.off);
-    if (!s) return perm & MEM_CREATE ? KERN_RESOURCE_SHORTAGE : KERN_INVALID_ADDRESS;
-    if (!DuplicateHandle(GetCurrentProcess(), s, server(), &m.section, 0, FALSE, DUPLICATE_SAME_ACCESS)) return KERN_RESOURCE_SHORTAGE;
-    if (perm & MEM_CREATE) CloseHandle(s);
-    Memory *o = kalloc(sizeof *o);
-    *o = m;
-    put64(c, m.size);
+    Memory *o = memory_new(perm & MEM_CREATE ? 0 : off, size);
+    if (!o) return perm & MEM_CREATE ? KERN_RESOURCE_SHORTAGE : KERN_INVALID_ADDRESS;
+    put64(c, o->size);
     put_port(c, port_new(PORT_MEMORY, (u64)o));
     return 0;
 }
@@ -492,7 +491,7 @@ void remote_end(Task *t)
 Msg *mig_call(Port *p, Msg *req)
 {
     static const u32 ndr[2] = {0, 1};
-    u8 out[1024];
+    u8 out[4608];
     u32 skip = 8;
     if (req->ndesc) {
         skip += 4;
@@ -736,6 +735,12 @@ u64 mach_trap(Cpu *c, u32 n, const u64 *a)
     case 14: return a[3] ? 0 : vm_protect(a[1], a[2], a[4] & 7) ? KERN_INVALID_ADDRESS : 0;
     case 15: return vm_alloc((u64 *)a[1], a[2], a[3], (u32)a[4], a[5] & 7);
     case 47: return mach_msg2(a);
+    case 100: {
+        lock();
+        u32 err = iokit_trap(a);
+        unlock();
+        return err;
+    }
     case 59: case 60: case 61: SwitchToThread(); return 0;
     case 89: *(u64 *)a[0] = 1ull << 32 | 1; return 0;
     case 43: {

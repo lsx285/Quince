@@ -12,7 +12,7 @@ NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *
 enum { INFO_BASIC = 4, INFO_POSITION = 14, INFO_EOF = 20, INFO_ID_FULL_DIR = 38, INFO_DISPOSITION_EX = 64, INFO_RENAME_EX = 65, INFO_LX_STAT = 70, DIR_BUF = 65536, DEVICE = 0x1000005 };
 #define PREBOOT "System/Volumes/Preboot"
 
-static thread_local File *held[16];
+static thread_local File *held[FDS_PASSED + 16];
 static thread_local u32 nheld;
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
@@ -395,16 +395,24 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
 
 static Ret rwv(i32 fd, const u64 *iov, u32 n, const i64 *at, bool write)
 {
-    u64 total = 0;
-    i64 off = at ? *at : 0;
-    for (u32 i = 0; i < n; i++) {
-        Ret r = rw(fd, (void *)iov[i * 2], iov[i * 2 + 1], at ? &off : nullptr, write);
-        if (r.err) return total ? ok(total) : r;
-        total += r.v0;
-        off += (i64)r.v0;
-        if (r.v0 < iov[i * 2 + 1]) break;
+    u64 total = 0, done = 0;
+    if (n > 1024) return fail(EINVAL);
+    if (n == 1) return rw(fd, (void *)iov[0], iov[1], at, write);
+    for (u32 i = 0; i < n; i++) total += iov[i * 2 + 1];
+    if (total > 1u << 30) return fail(EINVAL);
+    u8 *buf = malloc(total + 1);
+    if (!buf) return fail(ENOMEM);
+    for (u32 i = 0; write && i < n; done += iov[i * 2 + 1], i++) memcpy(buf + done, (void *)iov[i * 2], iov[i * 2 + 1]);
+    Ret r = rw(fd, buf, total, at, write);
+    done = 0;
+    for (u32 i = 0; !write && !r.err && i < n && done < r.v0; i++) {
+        u64 part = min(iov[i * 2 + 1], r.v0 - done);
+        vm_touch((void *)iov[i * 2], part);
+        memcpy((void *)iov[i * 2], buf + done, part);
+        done += part;
     }
-    return ok(total);
+    free(buf);
+    return r;
 }
 
 Ret file_seek(File *f, i64 off, u32 whence)

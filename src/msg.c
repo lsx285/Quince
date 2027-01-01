@@ -2,7 +2,7 @@
 #include "errno.h"
 
 enum {
-    SEND = 1, RCV = 2, RCV_LARGE = 4, RCV_LARGE_IDENTITY = 8, SEND_TIMEOUT = 0x10, RCV_TIMEOUT = 0x100,
+    SEND = 1, RCV = 2, RCV_LARGE = 4, RCV_LARGE_IDENTITY = 8, SEND_TIMEOUT = 0x10, SEND_NOTIFY = 0x80, RCV_TIMEOUT = 0x100,
     SEND_INVALID_DATA = 0x10000002, SEND_INVALID_DEST, SEND_TIMED_OUT, SEND_INTERRUPTED = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY, SEND_INVALID_RIGHT,
     SEND_INVALID_MEMORY = 0x1000000C, SEND_INVALID_TYPE = 0x1000000F,
     RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT, RCV_TOO_LARGE, RCV_PORT_DIED = 0x10004009, RCV_INTERRUPTED = 0x10004005,
@@ -137,6 +137,17 @@ static void copy_out(Msg *m)
     }
 }
 
+static void give_message_back(const MsgArgs *a, Msg *m)
+{
+    u32 *h = (u32 *)a->data;
+    h[0] = (a->bits & ~0x1F1Fu) | m->remote_type | (m->local ? (u32)m->local_type << 8 : 0);
+    h[2] = give_carried(task, m->remote, m->remote_type);
+    h[3] = give_carried(task, m->local, m->local_type);
+    if (m->ndesc) copy_out(m);
+    memcpy(h + 6, m->body, m->size - HEADER);
+    free_shell(m);
+}
+
 static u32 send(const MsgArgs *a)
 {
     if (a->send_size < HEADER || a->send_size & 3) return SEND_MSG_TOO_SMALL;
@@ -188,7 +199,8 @@ static u32 send(const MsgArgs *a)
         bool timed = a->opts & SEND_TIMEOUT;
         i32 r = timed && !a->timeout ? ETIMEDOUT : sleep_on(&p->qlimit, timed ? a->deadline : FOREVER);
         if (r) {
-            msg_free(m);
+            if (a->opts & SEND_NOTIFY && (e = entry_of(task, a->remote))) e->armed = e->possible;
+            give_message_back(a, m);
             return r == EINTR ? SEND_INTERRUPTED : SEND_TIMED_OUT;
         }
     }
@@ -226,6 +238,7 @@ u32 msg_take(const MsgArgs *a, Port *p, u32 *aux)
     if (!p->head) p->tail = nullptr;
     p->count--;
     wake_one(&p->qlimit);
+    if (p->requests && p->count < p->qlimit) send_possible(p);
     if (m->ndesc) copy_out(m);
     h[0] = (m->local ? m->local_type : 0) | (u32)m->remote_type << 8 | (m->ndesc ? COMPLEX : 0);
     h[1] = m->size;

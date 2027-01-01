@@ -717,7 +717,7 @@ void server_main(const wchar_t *dir)
                 busy = mach_time();
             }
         for (Task *t = K->tasks; t; t = t->next)
-            if (t->client && t->state == TASK_LIVE) busy = mach_time();
+            if (t->state == TASK_LIVE && (t->client || strstr(t->path, "/launchd_sim"))) busy = mach_time();
         if (K->stopping || mach_time() - busy > 60000000000) break;
         seen = K->nidle;
         if (seen < READY && !K->hosts_starting) {

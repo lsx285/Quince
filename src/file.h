@@ -9,6 +9,8 @@ enum {
     AT_FDCWD = -2, FDS = 10240,
 };
 
+enum { FDS_PASSED = 512 };
+
 struct File {
     HANDLE h, at;
     u32 kind, flags, refs, size;

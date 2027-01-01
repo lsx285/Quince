@@ -23,7 +23,15 @@ void port_ref(Port *p) { p->refs++; }
 
 void port_unref(Port *p)
 {
-    if (!--p->refs) kfree(p, sizeof *p);
+    if (p->refs - 1 > 1000000 || p->refs == 0x5F00 || p->refs == 0x5EFF) {
+        void *at[12];
+        u32 n = RtlCaptureStackBackTrace(1, 12, at, nullptr);
+        char s[200] = "";
+        for (u32 i = 0; i < n; i++) sprintf(s + strlen(s), " %llx", (u64)at[i] - (u64)GetModuleHandleW(nullptr));
+        tracef("PORTDROP [%u.%llu] %p refs %x kind %u call %d %llx%s\n", task->pid, self ? self->tid : 0, p, p->refs, p->kind, self ? self->number : 0, self ? self->call[0] : 0, s);
+        return;
+    }
+    if (!--p->refs) memset((u8 *)p + 8, 0xDB, sizeof *p - 8), kfree(p, sizeof *p);
 }
 
 static u32 bucket(const Port *p) { return (u64)p >> 7 & 255; }
@@ -277,7 +285,9 @@ void port_destroy(Port *p)
     wake_all(p);
     wake_all(&p->qlimit);
     if (p->kind == PORT_FILE && p->object) file_drop((File *)p->object), p->object = 0;
-    if (p->kind == PORT_MEMORY && p->object) memory_free(p);
+    if (p->kind == PORT_MEMORY && p->object) memory_free((Memory *)p->object), p->object = 0;
+    if (p->kind == PORT_SURFACE && p->object) surface_unport(p), p->object = 0;
+    if (p->kind == PORT_SURFACES && p->object) surface_close(p), p->object = 0;
     if (p->kind == PORT_IOITER && p->object) iterator_free(p), p->object = 0;
     if (p->kind == PORT_TIMER && p->object) timer_free((Timer *)p->object), p->object = 0;
     if (p->no_senders) {
@@ -296,7 +306,7 @@ void port_destroy(Port *p)
     port_unref(p);
 }
 
-i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
+static i32 carry(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
 {
     Entry *e = entry_of(t, name);
     if (!e) return KERN_INVALID_NAME;
@@ -355,6 +365,13 @@ i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
     return KERN_INVALID_VALUE;
 }
 
+i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
+{
+    i32 err = carry(t, name, disposition, out, carried);
+    if (err) *out = nullptr;
+    return err;
+}
+
 i32 drop_entry(Task *t, u32 name, u32 right, i32 delta)
 {
     Entry *e = entry_of(t, name);
@@ -391,7 +408,21 @@ i32 drop_entry(Task *t, u32 name, u32 right, i32 delta)
     return 0;
 }
 
-static i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
+void send_possible(Port *p)
+{
+    for (Entry **r = &p->requests, *e; (e = *r);) {
+        if (!e->armed) {
+            r = &e->request_next;
+            continue;
+        }
+        *r = e->request_next;
+        Port *to = e->dead_name;
+        e->dead_name = nullptr;
+        notify(to, NOTE_SEND_POSSIBLE, name_of(e->task, e));
+    }
+}
+
+static i32 request_dead_name(Task *t, u32 name, u32 id, bool now, Port *to, Port **previous)
 {
     Entry *e = entry_of(t, name);
     if (!e) return KERN_INVALID_NAME;
@@ -409,14 +440,17 @@ static i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
         notify(to, NOTE_DEAD_NAME, name);
         return 0;
     }
+    e->possible = id == NOTE_SEND_POSSIBLE;
+    e->armed = e->possible && now;
     e->request_next = e->port->requests;
     e->port->requests = e;
+    if (e->armed && e->port->count < e->port->qlimit) send_possible(e->port);
     return 0;
 }
 
 i32 request_notice(Task *t, u32 name, u32 id, u32 sync, Port *to, Port **previous)
 {
-    if (id == NOTE_DEAD_NAME || id == NOTE_SEND_POSSIBLE) return request_dead_name(t, name, to, previous);
+    if (id == NOTE_DEAD_NAME || id == NOTE_SEND_POSSIBLE) return request_dead_name(t, name, id, sync, to, previous);
     Entry *e = entry_of(t, name);
     if (!e) return KERN_INVALID_NAME;
     if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;

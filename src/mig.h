@@ -25,4 +25,13 @@ static inline void put_port(Call *c, Port *p)
     c->carried[c->nports++] = MOVE_SEND;
 }
 
+struct Memory {
+    HANDLE section;
+    u64 off, size;
+};
+
+Memory *memory_new(u64 at, u64 size);
+u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy);
 u32 iokit_call(Call *c, Port *p, u32 id);
+Port *surface_connect(void);
+u32 surface_call(Call *c, Port *p);

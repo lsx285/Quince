@@ -12,7 +12,7 @@ enum {
     DESC_PORT = 0, DESC_OOL, DESC_OOL_PORTS, DESC_OOL_VOLATILE, DESC_GUARDED,
     NOTE_SEND_POSSIBLE = 66, NOTE_DESTROYED = 69, NOTE_NO_SENDERS, NOTE_SEND_ONCE, NOTE_DEAD_NAME,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT, PORT_SURFACES, PORT_SURFACE };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -56,6 +56,7 @@ struct Entry {
     Port *port, *dead_name;
     u32 bits, urefs, hash_next, request_id;
     u8 gen;
+    bool possible, armed;
     Entry *request_next;
     Task *task;
 };
@@ -175,6 +176,8 @@ typedef struct {
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     struct Lock **locks;
+    struct Surface *surfaces;
+    u32 surface_id;
     alignas(64) volatile u32 lock;
 } Kernel;
 
@@ -206,7 +209,11 @@ void kfree(void *p, u64 size);
 HANDLE server(void);
 void remote_run(void);
 void remote_end(Task *t);
-void memory_free(Port *p);
+typedef struct Memory Memory;
+void memory_free(Memory *m);
+void surface_close(Port *p);
+void surface_unport(Port *p);
+u32 iokit_trap(const u64 *a);
 void iterator_free(Port *p);
 i32 sleep_on(const void *chan, u64 deadline);
 bool wake_all(const void *chan);
@@ -222,6 +229,7 @@ u64 timer_arm(Port *p, u64 at);
 u64 port_timers(Task *t);
 void port_ref(Port *p);
 void port_unref(Port *p);
+void send_possible(Port *p);
 void port_destroy(Port *p);
 Entry *entry_of(Task *t, u32 name);
 u32 name_of(const Task *t, const Entry *e);

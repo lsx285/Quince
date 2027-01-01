@@ -18,9 +18,12 @@ void die(const char *fmt, ...)
 {
     va_list a;
     va_start(a, fmt);
-    fputs("quince: ", stderr);
-    vfprintf(stderr, fmt, a);
-    fputc('\n', stderr);
+    char b[1024];
+    int n = snprintf(b, sizeof b, "quince: ");
+    n = min(n + vsnprintf(b + n, sizeof b - n - 1, fmt, a), (int)sizeof b - 2);
+    b[n++] = '\n';
+    DWORD done;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)n, &done, nullptr);
     va_end(a);
     fflush(stdout);
     ExitProcess(1);

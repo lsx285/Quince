@@ -346,6 +346,10 @@ static Ret send_msg(File *f, const Header *h, u32 flags)
     const u32 *c = (const u32 *)h->control;
     if (c && h->ncontrol >= 12 && c[1] == 0xFFFF && c[2] == 1) {
         nfiles = (c[0] - 12) / 4;
+        if (nfiles > FDS_PASSED) {
+            free(buf);
+            return fail(EINVAL);
+        }
         lock();
         files = kalloc(max(nfiles, 1u) * sizeof *files);
         unlock();

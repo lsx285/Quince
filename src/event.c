@@ -361,6 +361,7 @@ static i32 change(Kq *q, Event *e, bool *skip)
             err = loop_note(q, n, e, false);
             if (err) return e->fflags & WL_IGNORE && err == ESTALE ? 0 : err;
             if ((n->fflags & WL_COMMANDS) == WL_REQUEST) q->requested = false;
+            if ((e->fflags & WL_COMMANDS) == WL_WAKE) wake_all(n);
         }
         drop_note(n);
         return 0;

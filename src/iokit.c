@@ -1,6 +1,6 @@
 #include "mig.h"
 
-enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7, NOT_PERMITTED = (i32)0xE00002E2 };
+enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7 };
 enum : u32 { DICTIONARY = 1, ARRAY, SET, NUMBER, SYMBOL = 8, CHARS, DATA, FLAG, END = 0x80000000 };
 enum { RECURSIVE = 1, PARENTS = 2 };
 enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, NODES };
@@ -316,8 +316,7 @@ static u32 entry_call(Call *c, u32 node, u32 id)
     case 2854: return NOT_FOUND;
     case 2856: put64(c, 0x1E), put32(c, 0), put64(c, 0); return 0;
     case 2862:
-        if (node == SURFACE) return NOT_PERMITTED;
-        put_port(c, port_new(PORT_IOCONNECT, node));
+        put_port(c, node == SURFACE ? surface_connect() : port_new(PORT_IOCONNECT, node));
         put32(c, 0);
         return 0;
     case 2871: put64(c, 0x100000100 + node); return 0;
@@ -375,6 +374,7 @@ u32 iokit_call(Call *c, Port *p, u32 id)
     if (p->kind == PORT_IOENTRY) return entry_call(c, (u32)p->object, id);
     if (p->kind == PORT_IOITER) return iterator_call(c, (Iterator *)p->object, id);
     if (id == 2816) return 0;
+    if (id == 2865 && p->kind == PORT_SURFACES) return surface_call(c, p);
     if (id == 2865) tracef("[%u] IOKit %s method %u\n", task->pid, NODE[p->object].name, arg32(c, 0));
     return id == 2865 ? UNSUPPORTED : MIG_BAD_ID;
 }
