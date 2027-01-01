@@ -13,6 +13,7 @@ typedef struct Node {
 } Node;
 static Node *cache[4096];
 
+NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG);
 NTSYSAPI NTSTATUS NTAPI NtSetEaFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG);
 
 enum { TAG_LX_SYMLINK = 0xA000001D };
@@ -112,6 +113,41 @@ void vfs_forget(const char *path)
     ReleaseSRWLockExclusive(&cache_lock);
 }
 
+typedef struct {
+    u32 size;
+    wchar_t text[2048];
+} Name;
+
+static bool handle_name(HANDLE h, Name *n)
+{
+    IO_STATUS_BLOCK io;
+    return NtQueryInformationFile(h, &io, n, sizeof *n, 9) >= 0;
+}
+
+i32 vfs_by_id(u64 id, char *out, u32 cap)
+{
+    UNICODE_STRING name = {8, 8, (wchar_t *)&id};
+    OBJECT_ATTRIBUTES oa = {sizeof oa, root, &name};
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+    NTSTATUS st = NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                               FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+    if (st < 0) return ENOENT;
+    Name at, top;
+    bool known = handle_name(h, &at) && handle_name(root, &top);
+    NtClose(h);
+    if (!known || at.size < top.size || memcmp(at.text, top.text, top.size)) return ENOENT;
+    u32 n = (at.size - top.size) / 2;
+    wchar_t *w = at.text + top.size / 2;
+    if (n && *w++ != L'\\') return ENOENT;
+    if (n) n--;
+    for (u32 i = 0; i < n; i++) w[i] = w[i] == L'\\' ? L'/' : w[i] >= 0xF000 && w[i] < 0xF080 ? w[i] & 0x7F : w[i];
+    i32 len = n ? WideCharToMultiByte(CP_UTF8, 0, w, (i32)n, out, (i32)cap - 1, nullptr, nullptr) : 0;
+    if (n && !len) return ENAMETOOLONG;
+    out[len] = 0;
+    return 0;
+}
+
 i32 vfs_real(const char *path, bool follow, char *out, size_t cap)
 {
     char rest[4096];
@@ -120,6 +156,14 @@ i32 vfs_real(const char *path, bool follow, char *out, size_t cap)
     if (!rn) return ENOENT;
     if (rn >= sizeof rest) return ENAMETOOLONG;
     memcpy(rest, path, rn + 1);
+    u64 id;
+    i32 used = 0;
+    if (!strncmp(path, "/.vol/", 6) && sscanf(path, "/.vol/%*u/%llu%n", &id, &used) == 1) {
+        char real[1024];
+        i32 err = vfs_by_id(id, real, sizeof real);
+        if (err) return err;
+        if ((size_t)snprintf(rest, sizeof rest, "/%s%s", real, path + used) >= sizeof rest) return ENAMETOOLONG;
+    }
     char *p = rest;
     for (;;) {
         while (*p == '/') p++;

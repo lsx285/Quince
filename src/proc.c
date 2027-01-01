@@ -302,6 +302,17 @@ static Ret audit_call(u32 n, const u64 *a)
     return fail(ENOSYS);
 }
 
+static Ret io_policy(u32 cmd, u32 *p)
+{
+    enum { GET = 1, SET };
+    u32 scope = p[0], type = p[1];
+    if (type >= IO_POLICIES || (cmd != GET && cmd != SET)) return fail(EINVAL);
+    u32 *at = (scope == 1 ? self->io_policy : task->io_policy) + type;
+    if (cmd == GET) p[2] = *at;
+    else *at = p[2];
+    return ok(0);
+}
+
 static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
 {
     if (call == 5 || call == 8 || call == 15) return ok(0);
@@ -529,8 +540,9 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 294: if (a[0] + 1 > 1) *(u64 *)a[0] = cache_base; return ok(0);
     case 327: return ok(0);
     case 89: return ok(FDS);
+    case 322: return io_policy((u32)a[0], (u32 *)a[1]);
     case 545: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[6], (u32)a[7]);
-    case 36: case 180: case 322: case 440: case 445: case 446: case 454: case 444: case 530: case 535: case 552: return ok(0);
+    case 36: case 180: case 440: case 445: case 446: case 454: case 444: case 530: case 535: case 552: return ok(0);
     case 49: strncpy((char *)a[0], task->login, a[1]); return ok(0);
     case 50: strncpy(task->login, (const char *)a[0], sizeof task->login - 1); return ok(0);
     case 293:
@@ -580,8 +592,13 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         return fail(ENOSYS);
     }
     case 427: {
-        snprintf((char *)a[0], a[1], "%s", exec_path);
-        return fail(ENOENT);
+        char real[1024];
+        i32 err = vfs_by_id(a[3], real, sizeof real);
+        if (err) return fail(err);
+        u64 size = strlen(real) + 2;
+        if (size > a[1]) return fail(ENOSPC);
+        snprintf((char *)a[0], a[1], "/%s", real);
+        return ok(size);
     }
     case 38: return fail(ENOSYS);
     case 483: {
@@ -592,6 +609,11 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         return ok(0);
     }
     case 478: return ok(0);
+    case 479: {
+        char path[64];
+        snprintf(path, sizeof path, "/.vol/%u/%llu", *(const u32 *)a[0], *(const u64 *)a[1]);
+        return do_open(AT_FDCWD, path, (u32)a[2], 0);
+    }
     case 500: return file_random(a[0], a[1]);
     case 521: tracef("abort: %s\n", (const char *)a[4]); dump(c); task_exit(6);
     case 550: return map_with_linking((const u8 *)a[0], (u32)a[1], (const u8 *)a[2], (u32)a[3]);

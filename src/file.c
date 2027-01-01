@@ -845,8 +845,8 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
     }
     if (common & 0x40000000) PUT(u32, 0);
     if (vol) {
-        static const u64 cap[4] = {0x3FFFFF00000000, 0, 0x3FFFFF00000000, 0};
-        static const u32 sets[10] = {0xFFFFFFFF, 0xFFFFFFFF, 7, 0x3FFF, 0, 0xFFFFFFFF, 0xFFFFFFFF, 7, 0x3FFF, 0};
+        static const u64 cap[4] = {0x3FFFFF000A6E07, 0, 0x3FFFFF03FFFFFF, 0};
+        static const u32 sets[10] = {0xFFFFFFFF, 0xFFFFFFFF, 0x3F, 0x3FFF, 0x7FC, 0xFFFFFFFF, 0xFFFFFFFF, 0x3F, 0x3FFF, 0x7FC};
         if (vol & 1) PUT(u32, 26);
         if (vol & 2) PUT(u32, 0x4244);
         if (vol & 4) PUT(u64, 1ull << 40);

@@ -58,6 +58,7 @@ extern u64 cache_base;
 extern char exec_path[1024];
 void tracef(const char *fmt, ...);
 i32 vfs_real(const char *path, bool follow, char *out, size_t cap);
+i32 vfs_by_id(u64 id, char *out, u32 cap);
 HANDLE vfs_open_real(const char *real, ACCESS_MASK access, u32 disp, u32 opts, u32 mode, i32 *err);
 i32 vfs_readlink(const char *path, char *out, u32 cap);
 void vfs_forget(const char *real);

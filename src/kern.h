@@ -87,6 +87,8 @@ typedef struct {
 #define LOCAL_USER ((Cred){501, 20, 501, 20, 501, 20, 501, 100000})
 #define LOCAL_ROOT ((Cred){0, 0, 0, 0, 0, 0, 501, 100000})
 
+constexpr u32 IO_POLICIES = 16;
+
 struct Task {
     Task *next, *parent;
     Port *self, *special[16];
@@ -98,7 +100,7 @@ struct Task {
     u64 dyld_info, start;
     u64 exc_ports[16][2];
     Action act[33];
-    u32 sigpend, umask;
+    u32 sigpend, umask, io_policy[IO_POLICIES];
     bool dying, stopped, traced, client, watched;
     Fd *fds;
     u32 nfds;
@@ -125,6 +127,7 @@ struct Thread {
     u64 tid, pthread, queue, stack;
     u32 sigmask, sigpend, port, wintid, slot, suspended;
     bool interrupted, active, used;
+    u32 io_policy[IO_POLICIES];
     u8 work;
     u32 work_flags, saved_mask;
     bool saved_mask_set;

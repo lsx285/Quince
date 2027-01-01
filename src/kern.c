@@ -306,6 +306,7 @@ Task *task_new(Task *parent)
         t->pgid = parent->pgid;
         t->sid = parent->sid;
         t->umask = parent->umask;
+        memcpy(t->io_policy, parent->io_policy, sizeof t->io_policy);
         t->cred = parent->cred;
         t->log = parent->log;
         t->traced = parent->traced;
