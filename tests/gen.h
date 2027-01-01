@@ -8,7 +8,7 @@ typedef struct {
     uint64_t v[32][2];
 } Regs;
 
-enum { PER_PATTERN = 600, MEM_SIZE = 4096, MEM_BASE = 2048 };
+enum { PER_PATTERN = 3000, MEM_SIZE = 4096, MEM_BASE = 2048 };
 
 static uint64_t rng;
 
@@ -20,7 +20,7 @@ static uint64_t rnd(void)
     return rng * 0x2545F4914F6CDD1Dull;
 }
 
-enum { INT, SPN, SPD, MEM, VEC, SPND };
+enum { GPR, SPN, SPD, MEM, VEC, SPND };
 
 typedef struct {
     uint32_t mask, value;
@@ -29,13 +29,13 @@ typedef struct {
 } Pattern;
 
 static const Pattern patterns[] = {
-    {0x1F000000, 0x11000000, SPND, "add/sub imm"}, {0x1F800000, 0x12000000, SPD, "logical imm"}, {0x1F800000, 0x12800000, INT, "mov wide"},
-    {0x1F800000, 0x13000000, INT, "bitfield"}, {0x7FA00000, 0x13800000, INT, "extr"}, {0x1F000000, 0x0A000000, INT, "logical reg"},
-    {0x1F200000, 0x0B000000, INT, "add/sub reg"}, {0x1FE00000, 0x0B200000, SPND, "add/sub ext"}, {0x1FE0FC00, 0x1A000000, INT, "adc/sbc"},
-    {0x3FE00410, 0x3A400000, INT, "ccmp"}, {0x3FE00800, 0x1A800000, INT, "csel"}, {0x7FFFC000, 0x5AC00000, INT, "1-source"},
-    {0x7FE0F000, 0x1AC00000, INT, "div"}, {0x7FE0F000, 0x1AC02000, INT, "shift var"}, {0x7FE0E000, 0x1AC04000, INT, "crc32"},
-    {0x1F000000, 0x1B000000, INT, "mul"}, {0xFFE07C10, 0xBA000400, INT, "rmif"}, {0xFFFFBC1F, 0x3A00080D, INT, "setf"},
-    {0xFFFFFF1F, 0xD500401F, INT, "flag ops"},
+    {0x1F000000, 0x11000000, SPND, "add/sub imm"}, {0x1F800000, 0x12000000, SPD, "logical imm"}, {0x1F800000, 0x12800000, GPR, "mov wide"},
+    {0x1F800000, 0x13000000, GPR, "bitfield"}, {0x7FA00000, 0x13800000, GPR, "extr"}, {0x1F000000, 0x0A000000, GPR, "logical reg"},
+    {0x1F200000, 0x0B000000, GPR, "add/sub reg"}, {0x1FE00000, 0x0B200000, SPND, "add/sub ext"}, {0x1FE0FC00, 0x1A000000, GPR, "adc/sbc"},
+    {0x3FE00410, 0x3A400000, GPR, "ccmp"}, {0x3FE00800, 0x1A800000, GPR, "csel"}, {0x7FFFC000, 0x5AC00000, GPR, "1-source"},
+    {0x7FE0F000, 0x1AC00000, GPR, "div"}, {0x7FE0F000, 0x1AC02000, GPR, "shift var"}, {0x7FE0E000, 0x1AC04000, GPR, "crc32"},
+    {0x1F000000, 0x1B000000, GPR, "mul"}, {0xFFE07C10, 0xBA000400, GPR, "rmif"}, {0xFFFFBC1F, 0x3A00080D, GPR, "setf"},
+    {0xFFFFFF1F, 0xD500401F, GPR, "flag ops"},
     {0xFFA0FC00, 0x08207C00, MEM, "casp"}, {0x3FE07C00, 0x08A07C00, MEM, "cas"}, {0x3FFFFC00, 0x08DFFC00, MEM, "ldar"}, {0x3FFFFC00, 0x089FFC00, MEM, "stlr"},
     {0x3F208C00, 0x38200000, MEM, "ldadd.."}, {0x3F20FC00, 0x38208000, MEM, "swp"}, {0x3F3FFC00, 0x38BFC000, MEM, "ldapr"}, {0x3F200C00, 0x19000000, MEM, "ldapur"},
     {0x3F200000, 0x38000000, MEM, "ldst imm9"}, {0x3F200C00, 0x38200800, MEM, "ldst reg"}, {0x3FC00000, 0x39400000, MEM, "ldr uimm"}, {0x3F000000, 0x39000000, MEM, "ldst uimm"},
@@ -73,14 +73,14 @@ static uint32_t make_insn(const Pattern *p)
             i = fix_reg(i, 0, 1);
             if ((i & 0x3A000000) == 0x28000000) i = fix_reg(i, 10, 1);
         }
-        if (p->value == 0x08207C00) i &= ~(1u << 16 | 1u);
+        if (p->value == 0x08207C00) i = (i & ~(1u << 16 | 1u)) | 1u << 17 | 1u << 1;
     } else if (p->kind != VEC || (i & 0x7F000000) == 0x1E000000 || (i & 0x9FE08400) == 0x0E000400) {
         i = fix_reg(fix_reg(fix_reg(i, 0, 0), 5, 0), 16, 0);
-        if (p->kind == INT && p->value == 0x1B000000) i = fix_reg(i, 10, 0);
+        if (p->kind == GPR && p->value == 0x1B000000) i = fix_reg(i, 10, 0);
     }
     if (p->kind == SPND && (i >> 5 & 31) == 31) i ^= 1u << 9;
     if ((p->kind == SPD || p->kind == SPND) && (i & 31) == 31) i ^= 1u << 4;
-    return (i & p->mask) == p->value ? i : p->value;
+    return (i & p->mask) == p->value ? i : p->value | 1u << 5;
 }
 
 static uint64_t int_value(void)

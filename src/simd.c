@@ -110,7 +110,7 @@ static u64 fop(u32 op, u64 a, u64 b, u32 sz)
         if (sz == 3) return dflt(fbits(fma(x / 2, y, 1.5), sz), sz);
         return dflt(fbits((3 + x * y) / 2, sz), sz);
     }
-    if (nan2(a, b, sz, &r)) return r;
+    if (nan2(a, b, sz, &r)) return op == F_ABD ? r & ~sb : r;
     double x = f64(a, sz), y = f64(b, sz);
     switch (op) {
     case F_MAX: return x == y ? a & b : x > y ? a : b;
@@ -298,6 +298,11 @@ static u64 poly8(u64 a, u64 b)
     return r;
 }
 
+static u64 fmlal(u64 d, u16 n, u16 m, bool sub)
+{
+    return fma_(d, fconv(n, 1, 2) ^ (sub && !is_nan(n, 1) ? sign_bit(2) : 0), fconv(m, 1, 2), 2);
+}
+
 static bool three_same(Cpu *c, u32 i, bool scalar)
 {
     u32 q = scalar ? 0 : i >> 30 & 1, u = i >> 29 & 1, sz = i >> 22 & 3, op = i >> 11 & 31;
@@ -307,7 +312,7 @@ static bool three_same(Cpu *c, u32 i, bool scalar)
         if (!scalar && (u ? op == 25 : op == 29)) {
             u32 half_n = q ? 4 : 2, base = u ? half_n : 0;
             for (u32 e = 0; e < half_n; e++)
-                r.s[e] = (u32)fma_(rd->s[e], fconv(n.h[e + base], 1, 2) ^ (hi ? sign_bit(2) : 0), fconv(m.h[e + base], 1, 2), 2);
+                r.s[e] = (u32)fmlal(rd->s[e], n.h[e + base], m.h[e + base], hi);
             *rd = r;
             return true;
         }
@@ -907,6 +912,13 @@ static bool by_element(Cpu *c, u32 i, bool scalar)
         *rd = r;
         return true;
     }
+    if (sz == 2 && !scalar && (u ? op == 8 || op == 12 : op == 0 || op == 4)) {
+        u32 half_n = q ? 4 : 2, base = u ? half_n : 0;
+        u16 m = c->v[i >> 16 & 15].h[h << 2 | l << 1 | mb];
+        for (u32 e = 0; e < half_n; e++) r.s[e] = (u32)fmlal(rd->s[e], n.h[e + base], m, op & 4);
+        *rd = r;
+        return true;
+    }
     u32 es = fp ? (sz == 0 ? 1 : sz) : sz;
     if (es < 1 || (es == 3 && !fp)) return false;
     u32 idx = es == 1 ? h << 2 | l << 1 | mb : es == 2 ? h << 1 | l : h, rm = es == 1 ? i >> 16 & 15 : i >> 16 & 31, bits = 8u << es;
@@ -1064,18 +1076,16 @@ static bool sha512(Cpu *c, u32 i)
     else if ((i & 0xFFE0FC00) == 0xCE608C00) r = (V){.d = {n.d[0] ^ R64(m.d[0], 63), n.d[1] ^ R64(m.d[1], 63)}};
     else if ((i & 0xFFE00000) == 0xCE800000) r = (V){.d = {R64(n.d[0] ^ m.d[0], i >> 10 & 63), R64(n.d[1] ^ m.d[1], i >> 10 & 63)}};
     else if ((i & 0xFFE0FC00) == 0xCE608000) {
-        u64 s1 = R64(n.d[1], 14) ^ R64(n.d[1], 18) ^ R64(n.d[1], 41);
-        r.d[1] = ((n.d[1] & m.d[0]) ^ (~n.d[1] & m.d[1])) + s1 + d.d[1];
+        u64 s1 = R64(m.d[1], 14) ^ R64(m.d[1], 18) ^ R64(m.d[1], 41);
+        r.d[1] = ((m.d[1] & n.d[0]) ^ (~m.d[1] & n.d[1])) + s1 + d.d[1];
         u64 t = r.d[1] + m.d[0], s2 = R64(t, 14) ^ R64(t, 18) ^ R64(t, 41);
-        r.d[0] = ((t & n.d[1]) ^ (~t & m.d[0])) + s2 + d.d[0];
+        r.d[0] = ((t & m.d[1]) ^ (~t & n.d[0])) + s2 + d.d[0];
     } else if ((i & 0xFFE0FC00) == 0xCE608400) {
-        u64 x = n.d[0], s1 = R64(m.d[1], 28) ^ R64(m.d[1], 34) ^ R64(m.d[1], 39);
+        u64 x = n.d[0], s1 = R64(m.d[0], 28) ^ R64(m.d[0], 34) ^ R64(m.d[0], 39);
         r.d[1] = ((m.d[1] & x) ^ (m.d[1] & m.d[0]) ^ (x & m.d[0])) + s1 + d.d[1];
         u64 s2 = R64(r.d[1], 28) ^ R64(r.d[1], 34) ^ R64(r.d[1], 39);
         r.d[0] = ((r.d[1] & m.d[0]) ^ (r.d[1] & m.d[1]) ^ (m.d[1] & m.d[0])) + s2 + d.d[0];
     } else if ((i & 0xFFE0FC00) == 0xCE608800) {
-        r.d[0] = d.d[0] + n.d[0] + (R64(n.d[0], 19) ^ R64(n.d[0], 61) ^ n.d[0] >> 6);
-        r.d[1] = d.d[1] + n.d[1] + (R64(n.d[1], 19) ^ R64(n.d[1], 61) ^ n.d[1] >> 6);
         r.d[0] = d.d[0] + m.d[0] + (R64(n.d[0], 19) ^ R64(n.d[0], 61) ^ n.d[0] >> 6);
         r.d[1] = d.d[1] + m.d[1] + (R64(n.d[1], 19) ^ R64(n.d[1], 61) ^ n.d[1] >> 6);
     } else if ((i & 0xFFFFFC00) == 0xCEC08000) {

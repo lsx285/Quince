@@ -26,7 +26,7 @@ int main(int argc, char **argv)
     static u32 code[2];
     u32 bad_total = 0, run = 0;
     for (u32 p = 0; p < PATTERNS; p++) {
-        u32 bad = 0, miss = 0, wrong_reg = 0;
+        u32 bad = 0, miss = 0, wrong_reg = 0, faults = 0;
         for (u32 t = p * PER_PATTERN; t < (p + 1) * PER_PATTERN; t++) {
             Regs in, want;
             rng = 0x9E3779B97F4A7C15ull * (t + 1);
@@ -35,7 +35,10 @@ int main(int argc, char **argv)
             insn = memory_offset_fix(insn, &in);
             u8 head[6];
             if (fread(head, 1, 6, f) != 6 || rd32(head + 1) != insn) die("vector file does not match at test %u", t);
-            if (head[0]) continue;
+            if (head[0]) {
+                faults++;
+                continue;
+            }
             if (patterns[p].kind == MEM) in.x[1] = MEM_BASE;
             want = in;
             memcpy(want_mem, mem, MEM_SIZE);
@@ -76,6 +79,7 @@ int main(int argc, char **argv)
             }
         }
         if (bad) printf("%-20s %u bad: %u not executed, %u wrong\n", patterns[p].name, bad, miss, wrong_reg);
+        if (faults == PER_PATTERN) printf("%-20s never ran on hardware\n", patterns[p].name);
         bad_total += bad;
     }
     printf("%u executed, %u bad\n", run, bad_total);
