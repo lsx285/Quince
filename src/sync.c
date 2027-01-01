@@ -421,12 +421,14 @@ static const void *channel_of(u32 op, u64 at) { return (void *)(at ^ ((op & 0xFF
 static Ret address_wait(u32 op, u64 at, u64 value, u64 deadline)
 {
     bool wide = (op & 0xFF) >= 4;
+    const void *chan = channel_of(op, at);
     vm_touch((void *)at, 8);
     lock();
     i32 err = 0;
-    if (wide ? *(volatile u64 *)at == value : *(volatile u32 *)at == (u32)value) err = sleep_on(channel_of(op, at), deadline);
+    if (wide ? *(volatile u64 *)at == value : *(volatile u32 *)at == (u32)value) err = sleep_on(chan, deadline);
+    u32 left = sleepers(chan);
     unlock();
-    if (!err) return ok(0);
+    if (!err) return ok(left);
     return op & 0x1000000 ? ok((u64)-(i64)err) : fail(err);
 }
 

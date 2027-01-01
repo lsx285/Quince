@@ -159,6 +159,13 @@ static bool wake(const void *chan, bool all)
     return any;
 }
 
+u32 sleepers(const void *chan)
+{
+    u32 n = 0;
+    for (Thread *t = *channel(chan); t; t = t->chan_next) n += t->chan == chan;
+    return n;
+}
+
 bool wake_all(const void *chan) { return wake(chan, true); }
 bool wake_one(const void *chan) { return wake(chan, false); }
 

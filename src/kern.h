@@ -208,6 +208,7 @@ void remote_end(Task *t);
 void memory_free(Port *p);
 i32 sleep_on(const void *chan, u64 deadline);
 bool wake_all(const void *chan);
+u32 sleepers(const void *chan);
 bool wake_thread(Thread *t, const void *chan);
 bool wake_one(const void *chan);
 Thread *thread_new(Task *t);
