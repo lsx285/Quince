@@ -132,6 +132,7 @@ static void enter(Cpu *c, Thread *h, u64 errors)
         n = errors;
         n += pool_events(h->loop, list + errors * 72, (u32)(16 - errors), &top, flags & MANAGER ? 1 : h->loop->kind == KQ_POOL ? 2 : 0);
         events = list;
+        if (h->loop->servicer == h && h->loop->kind == KQ_POOL) h->loop->servicer = nullptr;
     }
     h->used = true;
     memset(c->x, 0, sizeof c->x);
@@ -169,10 +170,9 @@ static void park(Cpu *c)
                 h->work = WORK_EXIT;
             }
         }
-        pool_kick(h->task);
         enter(c, h, 0);
-        if (h->work == WORK_EVENTS || h->work == WORK_LOOP)
-            if (!c->x[5]) continue;
+        if ((h->work == WORK_EVENTS || h->work == WORK_LOOP) && !c->x[5]) continue;
+        pool_kick(h->task);
         return;
     }
 }

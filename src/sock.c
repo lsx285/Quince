@@ -415,7 +415,7 @@ static Ret option(Sock *s, u32 level, u32 name, u64 val, u64 len)
     if (level == 0) {
         u32 pid = s->peer ? s->peer->pid : 0;
         if (name == 1) {
-            u32 cred[19] = {0, 501, 1, 20};
+            u32 cred[19] = {0, task->cred.euid, 1, task->cred.egid};
             memcpy((void *)val, cred, min(*(u32 *)len, 76u));
             *(u32 *)len = 76;
             return ok(0);

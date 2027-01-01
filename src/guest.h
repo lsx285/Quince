@@ -64,5 +64,8 @@ void vfs_root(wchar_t out[MAX_PATH]);
 HANDLE vfs_handle(void);
 i32 to_wide(const char *s, u32 n, wchar_t *out, u32 cap);
 u32 from_wide(const wchar_t *s, u32 n, char *out, u32 cap);
-NTSTATUS set_lxmod(HANDLE h, u32 mode);
+#define LX_UID "$LXUID"
+#define LX_GID "$LXGID"
+#define LX_MODE "$LXMOD"
+NTSTATUS set_lx(HANDLE h, const char *name, u32 v);
 void vm_release(HANDLE section);

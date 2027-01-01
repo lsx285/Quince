@@ -1,4 +1,4 @@
-#include "guest.h"
+#include "kern.h"
 #include "errno.h"
 
 static HANDLE root;
@@ -160,25 +160,55 @@ i32 vfs_real(const char *path, bool follow, char *out, size_t cap)
     return 0;
 }
 
+typedef struct {
+    u32 next;
+    u8 flags, nlen;
+    u16 vlen;
+    char name[7];
+    u8 val[4], pad;
+} LxEa;
+
+static u32 lx_add(LxEa *e, u32 n, const char *name, u32 v)
+{
+    if (n) e[n - 1].next = sizeof *e;
+    e[n] = (LxEa){.nlen = 6, .vlen = 4};
+    memcpy(e[n].name, name, 7);
+    memcpy(e[n].val, &v, 4);
+    return n + 1;
+}
+
+NTSTATUS set_lx(HANDLE h, const char *name, u32 v)
+{
+    LxEa e;
+    IO_STATUS_BLOCK io;
+    ULONG size = lx_add(&e, 0, name, v) * sizeof e;
+    NTSTATUS st = NtSetEaFile(h, &io, &e, size);
+    if (st != STATUS_ACCESS_DENIED) return st;
+    HANDLE own = ReOpenFile(h, FILE_READ_EA | FILE_WRITE_EA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (own == INVALID_HANDLE_VALUE) return st;
+    st = NtSetEaFile(own, &io, &e, size);
+    NtClose(own);
+    return st;
+}
+
 HANDLE vfs_open_real(const char *real, ACCESS_MASK access, u32 disp, u32 opts, u32 mode, i32 *err)
 {
     wchar_t w[2048];
-    struct {
-        u32 next;
-        u8 flags, nlen;
-        u16 vlen;
-        char name[7];
-        u8 val[4];
-    } ea = {0, 0, 6, 4, "$LXMOD", {}};
-    memcpy(ea.val, &mode, 4);
-    bool plain = disp == FILE_OPEN || !mode || mode == (S_REG | 0644) || mode == (S_DIR | 0755);
+    LxEa ea[3];
+    u32 n = 0;
+    if (disp != FILE_OPEN && mode) {
+        const Cred *c = &task->cred;
+        if (c->euid) n = lx_add(ea, n, LX_UID, c->euid);
+        if (c->egid) n = lx_add(ea, n, LX_GID, c->egid);
+        if (mode != (S_REG | 0644) && mode != (S_DIR | 0755)) n = lx_add(ea, n, LX_MODE, mode);
+    }
     HANDLE h;
     *err = 0;
     if (to_wide(real, (u32)strlen(real), w, countof(w)) < 0) {
         *err = EILSEQ;
         return nullptr;
     }
-    NTSTATUS st = open_wide(w, access, disp, opts, plain ? nullptr : &ea, plain ? 0 : 19, &h);
+    NTSTATUS st = open_wide(w, access, disp, opts, n ? ea : nullptr, n * sizeof *ea, &h);
     if (st >= 0) return h;
     *err = nt_errno(st);
     return nullptr;
@@ -220,17 +250,3 @@ void vfs_forget_all(void)
 
 void vfs_root(wchar_t out[MAX_PATH]) { wcscpy(out, root_path); }
 HANDLE vfs_handle(void) { return root; }
-
-NTSTATUS set_lxmod(HANDLE h, u32 mode)
-{
-    struct {
-        u32 next;
-        u8 flags, nlen;
-        u16 vlen;
-        char name[7];
-        u8 val[4];
-    } ea = {0, 0, 6, 4, "$LXMOD", {}};
-    memcpy(ea.val, &mode, 4);
-    IO_STATUS_BLOCK io;
-    return NtSetEaFile(h, &io, &ea, 19);
-}

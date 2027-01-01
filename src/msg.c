@@ -19,6 +19,7 @@ Msg *msg_new(u32 size, u32 ndesc)
     m->size = size;
     m->ndesc = ndesc;
     m->pid = task ? task->pid : 0;
+    if (task) m->cred = task->cred;
     if (ndesc) {
         m->desc = kalloc(ndesc * sizeof *m->desc);
         memcpy(m->body, &ndesc, 4);
@@ -52,10 +53,16 @@ void msg_free(Msg *m)
     free_shell(m);
 }
 
+static u8 carried_as(u32 disposition)
+{
+    return disposition == COPY_SEND || disposition == MAKE_SEND ? MOVE_SEND : disposition == MAKE_ONCE ? MOVE_ONCE : (u8)disposition;
+}
+
 static u32 copy_ports(Desc *d, const u32 *names, u32 disposition)
 {
     Port **v = kalloc(max(d->size, 1u) * 8);
     d->data = v;
+    d->carried = carried_as(disposition);
     for (u32 i = 0; i < d->size; i++)
         if (names[i] && names[i] != ~0u && take_right(task, names[i], disposition, &v[i], &d->carried)) return SEND_INVALID_RIGHT;
     return 0;
@@ -70,6 +77,7 @@ static u32 copy_in(Msg *m)
         d->type = p[11];
         if (d->type == DESC_PORT || d->type == DESC_GUARDED) {
             u32 name = d->type == DESC_PORT ? rd32(p) : rd32(p + 12);
+            d->carried = carried_as(p[10]);
             if (name && name != ~0u && take_right(task, name, p[10], &d->port, &d->carried)) return SEND_INVALID_RIGHT;
             p += d->type == DESC_PORT ? 12 : 16;
             continue;
@@ -159,7 +167,7 @@ static u32 send(const MsgArgs *a)
         Port *to = m->local;
         u8 type = m->local_type;
         m->local = nullptr;
-        Msg *r = p->kind == PORT_LAUNCHD ? launchd_call(m) : mig_call(p, m);
+        Msg *r = mig_call(p, m);
         msg_free(m);
         if (!r) {
             if (to) drop_right(to, type);
@@ -171,6 +179,7 @@ static u32 send(const MsgArgs *a)
         }
         r->id = a->id + 100;
         r->pid = 0;
+        r->cred = (Cred){};
         r->remote = to;
         r->remote_type = type;
         msg_post(to, r);
@@ -227,7 +236,7 @@ u32 msg_take(const MsgArgs *a, Port *p, u32 *aux)
     h[5] = m->id;
     memcpy(h + 6, m->body, m->size - HEADER);
     u32 *t = (u32 *)(a->rcv + body);
-    u32 full[17] = {0, trailer, p->seqno++, 501, 20, 501, 501, 20, 501, 20, m->pid, 100000, m->pid, (u32)p->context, (u32)(p->context >> 32)};
+    u32 full[17] = {0, trailer, p->seqno++, m->cred.euid, m->cred.egid, m->cred.auid, m->cred.euid, m->cred.egid, m->cred.uid, m->cred.gid, m->pid, m->cred.asid, m->pid, (u32)p->context, (u32)(p->context >> 32)};
     memcpy(t, full, trailer);
     if (a->aux_rcv && a->aux_cap >= 8) {
         u32 n = min(m->aux_size, a->aux_cap);

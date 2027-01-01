@@ -409,8 +409,9 @@ typedef struct {
 static bool take_port(Note *n, Event *e, Space *sp)
 {
     Port *on = n->obj, *p = on ? port_ready(on) : nullptr;
+    e->fflags = 0;
     if (!on) {
-        e->flags |= END;
+        e->flags |= n->flags & VANISHED ? VANISHED | ONESHOT : END;
         return true;
     }
     if (!p) return false;
@@ -447,7 +448,7 @@ static bool take_port(Note *n, Event *e, Space *sp)
 
 static bool collect(Note *n, Event *e, Space *sp)
 {
-    *e = (Event){n->ident, n->filter, n->flags & ~(u16)(ADD | REMOVE | ENABLE | DISABLE), n->qos, n->udata, n->fflags, n->xflags, 0};
+    *e = (Event){n->ident, n->filter, n->flags & ~(u16)(ADD | REMOVE | ENABLE | DISABLE | VANISHED), n->qos, n->udata, n->fflags, n->xflags, 0};
     memcpy(e->ext, n->ext, sizeof e->ext);
     bool eof = false;
     switch (n->filter) {

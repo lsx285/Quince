@@ -50,6 +50,70 @@ static void add_line(const wchar_t *root, const wchar_t *file, const char *line)
     CloseHandle(h);
 }
 
+static void switch_off(const wchar_t *path)
+{
+    wchar_t off[1024];
+    swprintf(off, countof(off), L"%ls.off", path);
+    if (!MoveFileExW(path, off, MOVEFILE_REPLACE_EXISTING) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) die("cannot rename %ls (%lu)", path, GetLastError());
+}
+
+static void move_services(const wchar_t *from, const wchar_t *to, const wchar_t *const *names, u32 n, bool named)
+{
+    wchar_t a[1024], b[1024];
+    WIN32_FIND_DATAW d;
+    swprintf(a, countof(a), L"%ls\\*.plist", from);
+    HANDLE h = FindFirstFileW(a, &d);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        u32 i = 0;
+        d.cFileName[wcslen(d.cFileName) - 6] = 0;
+        while (i < n && wcscmp(names[i], d.cFileName)) i++;
+        if ((i < n) != named) continue;
+        swprintf(a, countof(a), L"%ls\\%ls.plist", from, d.cFileName);
+        swprintf(b, countof(b), L"%ls\\%ls.plist", to, d.cFileName);
+        if (!MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING)) die("cannot move %ls (%lu)", a, GetLastError());
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+}
+
+static void keep_services(const wchar_t *root, const wchar_t *dir, const wchar_t *const *keep, u32 n)
+{
+    wchar_t on[1024], off[1024];
+    swprintf(on, countof(on), L"%ls\\%ls", root, dir);
+    swprintf(off, countof(off), L"%ls.off", on);
+    CreateDirectoryW(off, nullptr);
+    move_services(on, off, keep, n, false);
+    move_services(off, on, keep, n, true);
+}
+
+static void keep_programs(const wchar_t *root)
+{
+    static const wchar_t *const boot[] = {
+        L"usr\\libexec\\sysstatuscheck", L"usr\\libexec\\MobileAssetEarlyBootTask", L"usr\\libexec\\aidearlyboot", L"usr\\libexec\\tzinit",
+        L"usr\\libexec\\applekeystored", L"usr\\libexec\\init_data_protection", L"usr\\libexec\\systemstats_boot", L"usr\\libexec\\rootless-init",
+        L"usr\\libexec\\xpcroleaccountd", L"usr\\libexec\\prng_seedctl", L"usr\\libexec\\endpointsecurityd", L"usr\\libexec\\mobile_obliterator",
+        L"usr\\libexec\\init_exclavekit", L"usr\\sbin\\BootCacheControl", L"private\\etc\\rc.netboot", L"System\\Library\\CoreServices\\rc.trampoline",
+        L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig"};
+    static const wchar_t *const daemons[] = {
+        L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
+        L"com.apple.coreservicesd", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated"};
+    wchar_t path[1024];
+    for (u32 i = 0; i < countof(boot); i++) {
+        swprintf(path, countof(path), L"%ls\\%ls", root, boot[i]);
+        switch_off(path);
+    }
+    static const wchar_t *const idle[] = {L"dirs_cleaner", L"cc_fips_test"};
+    for (u32 i = 0; i < countof(idle); i++) {
+        wchar_t yes[1024];
+        swprintf(yes, countof(yes), L"%ls\\usr\\bin\\true", root);
+        swprintf(path, countof(path), L"%ls\\usr\\libexec\\%ls", root, idle[i]);
+        if (!CopyFileW(yes, path, FALSE)) die("cannot replace %ls (%lu)", path, GetLastError());
+    }
+    keep_services(root, L"System\\Library\\LaunchDaemons", daemons, countof(daemons));
+    keep_services(root, L"Library\\LaunchDaemons", nullptr, 0);
+    keep_services(root, L"Library\\Apple\\System\\Library\\LaunchDaemons", nullptr, 0);
+}
+
 void prepare(const wchar_t *dir)
 {
     static const wchar_t *const extra[] = {L"Users\\quince", L"Users\\quince\\Library", L"Users\\quince\\Library\\Caches", L"Users\\quince\\Library\\Preferences", L"Users\\quince\\Library\\Developer", L"private\\var\\select", L"private\\var\\folders", L"private\\var\\run", L"private\\var\\db"};
@@ -74,5 +138,6 @@ void prepare(const wchar_t *dir)
     }
     add_line(root, L"passwd", "quince:*:501:20:Quince:/Users/quince:/bin/zsh\n");
     add_line(root, L"master.passwd", "quince:*:501:20::0:0:Quince:/Users/quince:/bin/zsh\n");
+    keep_programs(root);
     cache_prepare(dir);
 }

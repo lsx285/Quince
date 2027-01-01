@@ -209,6 +209,7 @@ static void thread_free(Thread *t)
     t->self->object = 0;
     for (u32 i = 0; i < countof(t->special); i++)
         if (t->special[i]) drop_right(t->special[i], MOVE_SEND);
+    if (t->reply) port_unref(t->reply);
     port_destroy(t->self);
     thread_drop(t);
 }
@@ -236,19 +237,25 @@ void kernel_open(void)
     if (K->magic != MAGIC) {
         K->used = (sizeof(Kernel) + 4095) & ~4095ull;
         K->committed = CHUNK;
-        K->next_pid = 1;
+        K->next_pid = 0;
         K->next_tid = 1000;
         K->host = port_new(PORT_HOST, 0);
         K->host_priv = port_new(PORT_HOST, 1);
         K->clock[0] = port_new(PORT_CLOCK, 0);
         K->clock[1] = port_new(PORT_CLOCK, 1);
-        K->launchd = port_new(PORT_LAUNCHD, 0);
-        K->init = task_new(nullptr);
-        strcpy(K->init->path, "/sbin/launchd");
-        K->next_pid = 100;
+        K->kernel = task_new(nullptr);
+        strcpy(K->kernel->path, "kernel_task");
+        K->next_pid = 1;
         K->magic = MAGIC;
     }
     unlock();
+}
+
+void set_port(Port **at, Port *p)
+{
+    if (p) port_ref(p), p->srights++;
+    if (*at) drop_right(*at, MOVE_SEND);
+    *at = p;
 }
 
 Task *task_new(Task *parent)
@@ -265,19 +272,17 @@ Task *task_new(Task *parent)
     t->umask = 022;
     t->pgid = t->sid = t->pid;
     give_right(t, t->self, RIGHT_SEND);
-    Port *boot = K->launchd;
     if (parent) {
         t->pgid = parent->pgid;
         t->sid = parent->sid;
         t->umask = parent->umask;
+        t->cred = parent->cred;
         t->log = parent->log;
         t->traced = parent->traced;
         memcpy(t->cwd, parent->cwd, sizeof t->cwd);
-        if (parent->special[4]) boot = parent->special[4];
-    }
-    if (boot) {
-        port_ref(boot), boot->srights++;
-        t->special[4] = boot;
+        memcpy(t->login, parent->login, sizeof t->login);
+        set_port(&t->special[4], parent->special[4]);
+        for (u32 i = 0; i < countof(t->registered); i++) set_port(&t->registered[i], parent->registered[i]);
     }
     t->next = K->tasks;
     K->tasks = t;
@@ -301,13 +306,14 @@ void task_cleanup(Task *t, u32 status)
     while (t->threads) thread_free(t->threads);
     for (u32 i = 0; i < t->nfds; i++)
         if (t->fds[i].f) file_drop(t->fds[i].f);
+    locks_drop(0, t);
     kfree(t->fds, t->nfds * sizeof(Fd));
     t->fds = nullptr;
     t->nfds = 0;
     names_free(t);
     for (u32 i = 0; i < countof(t->special); i++)
         if (t->special[i]) drop_right(t->special[i], MOVE_SEND), t->special[i] = nullptr;
-    for (u32 i = 0; i < 3; i++)
+    for (u32 i = 0; i < countof(t->registered); i++)
         if (t->registered[i]) drop_right(t->registered[i], MOVE_SEND), t->registered[i] = nullptr;
     t->self->object = 0;
     port_destroy(t->self);
@@ -315,8 +321,8 @@ void task_cleanup(Task *t, u32 status)
     if (t->args) kfree(t->args, t->args_size), t->args = nullptr;
     for (Task *c = K->tasks; c; c = c->next)
         if (c->parent == t) {
-            c->parent = K->init;
-            if (c->state == TASK_ZOMBIE) wake_all(&K->init->state);
+            c->parent = K->init && K->init != t ? K->init : K->kernel;
+            if (c->state == TASK_ZOMBIE) wake_all(&c->parent->state);
         }
     t->status = status;
     t->state = TASK_ZOMBIE;

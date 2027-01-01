@@ -10,7 +10,7 @@ enum {
     RIGHT_SEND = 1 << 16, RIGHT_RECEIVE = 1 << 17, RIGHT_ONCE = 1 << 18, RIGHT_SET = 1 << 19, RIGHT_DEAD = 1 << 20,
     MOVE_RECEIVE = 16, MOVE_SEND, MOVE_ONCE, COPY_SEND, MAKE_SEND, MAKE_ONCE,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_LAUNCHD, PORT_FILE };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -23,6 +23,7 @@ typedef struct Port Port;
 typedef struct Msg Msg;
 typedef struct Entry Entry;
 typedef struct File File;
+typedef struct FileLock FileLock;
 typedef struct Sock Sock;
 typedef struct Note Note;
 typedef struct Kq Kq;
@@ -75,9 +76,16 @@ typedef struct {
 
 enum { TASK_LIVE, TASK_ZOMBIE, TASK_GONE };
 
+typedef struct {
+    u32 uid, gid, euid, egid, suid, sgid, auid, asid;
+} Cred;
+
+#define LOCAL_USER ((Cred){501, 20, 501, 20, 501, 20, 501, 100000})
+
 struct Task {
     Task *next, *parent;
     Port *self, *special[16];
+    Cred cred;
     u32 pid, pgid, sid, winpid, state, status, hash[256], cap, free;
     Entry *names;
     Thread *threads;
@@ -98,7 +106,7 @@ struct Task {
     u8 *args;
     u32 args_size;
     u64 cpu_time, child_time;
-    char path[1024], cwd[1024];
+    char path[1024], cwd[1024], login[32];
 };
 
 enum { WORK_NONE, WORK_PLAIN, WORK_EVENTS, WORK_LOOP, WORK_EXIT };
@@ -114,7 +122,8 @@ struct Thread {
     u8 work;
     u32 work_flags, saved_mask;
     bool saved_mask_set;
-    u64 alt_sp, alt_size, cpu;
+    u64 alt_sp, alt_size, cpu, call[7];
+    i32 number;
     Kq *loop;
     char name[64];
 };
@@ -129,6 +138,7 @@ typedef struct {
 struct Msg {
     Msg *next;
     u32 cap, size, ndesc, pid;
+    Cred cred;
     Port *remote, *local;
     Desc *desc;
     u8 remote_type, local_type;
@@ -149,12 +159,13 @@ typedef struct {
     void *free[40];
     Thread *chan[CHANNELS];
     Task *tasks;
-    Task *init;
+    Task *kernel, *init;
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
     bool stopping;
-    Port *host, *host_priv, *clock[2], *launchd;
-    u32 next_pid;
+    Port *host, *host_priv, *clock[2], *session, *host_special[40];
+    u32 next_pid, next_coalition, directory;
+    FileLock *file_locks;
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     struct Lock **locks;
@@ -172,6 +183,7 @@ extern thread_local Thread *self;
 extern Starts starts;
 
 void kernel_open(void);
+void set_port(Port **at, Port *p);
 Task *task_new(Task *parent);
 void task_cleanup(Task *t, u32 status);
 Task *task_find(u32 pid);
@@ -220,7 +232,6 @@ Msg *msg_new(u32 size, u32 ndesc);
 u32 msg_bytes(const Port *p, u64 opts);
 u32 msg_take(const MsgArgs *a, Port *p, u32 *aux);
 Msg *mig_call(Port *p, Msg *req);
-Msg *launchd_call(Msg *m);
 u32 give_carried(Task *t, Port *p, u8 carried);
 void msg_post(Port *p, Msg *m);
 void msg_free(Msg *m);
@@ -296,6 +307,7 @@ void note_detach_all(Note **list);
 void pool_kick(Task *t);
 void pool_exit(Thread *t);
 void signal_task(Task *t, u32 sig, Thread *to);
+void signal_fault(u32 sig);
 bool signal_due(const Thread *t);
 void signal_deliver(Cpu *c);
 void sync_forget(Task *t);

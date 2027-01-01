@@ -50,6 +50,7 @@ File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj)
     u32 n = (u32)strlen(path) + 1, size = sizeof(File) + n;
     lock();
     File *f = kalloc(size);
+    if (kind == F_FILE) f->open = kalloc(sizeof *f->open), f->open->refs = 1;
     unlock();
     f->h = h;
     f->kind = kind;
@@ -79,6 +80,10 @@ void file_drop(File *f)
     if (f->kind == F_KQUEUE) kq_close(f->obj);
     else if (f->obj) sock_close(f->obj);
     if (f->dir) kfree(f->dir, DIR_BUF);
+    if (f->open && !--f->open->refs) {
+        if (f->open->ino) locks_drop(f->open->ino, f->open);
+        kfree(f->open, sizeof *f->open);
+    }
     kfree(f, f->size);
 }
 
@@ -92,6 +97,7 @@ static File *file_move(File *f, bool away)
     n->dir = nullptr;
     n->dir_pos = n->dir_len = 0;
     n->away = away;
+    if (n->open) n->open->refs++;
     if (f->obj) {
         if (f->kind == F_KQUEUE) ((Kq *)f->obj)->refs++;
         else ((Sock *)f->obj)->users++;
@@ -156,6 +162,7 @@ i32 fd_close(i32 fd)
     lock();
     File *f = fd >= 0 && fd < task->nfds ? task->fds[fd].f : nullptr;
     if (f) task->fds[fd].f = nullptr;
+    if (f && f->open && f->open->ino) locks_drop(f->open->ino, task);
     unlock();
     if (!f) return EBADF;
     file_put(f);
@@ -199,6 +206,8 @@ i32 stat_handle(HANDLE h, Stat *s)
     }
     if (st < 0) return nt_errno(st);
     *s = (Stat){.dev = 0x2000000, .ino = (u64)i.id, .size = (u64)i.eof, .alloc = (u64)i.alloc, .atime = unix_ns(i.access), .mtime = unix_ns(i.write), .ctime = unix_ns(i.change), .btime = unix_ns(i.birth), .nlink = i.links, .attrs = i.attrs};
+    if (i.lx & 1) s->uid = i.uid;
+    if (i.lx & 2) s->gid = i.gid;
     bool dir = i.attrs & FILE_ATTRIBUTE_DIRECTORY;
     if (i.tag == 0xA000001D) s->mode = S_LNK | 0755;
     else s->mode = i.lx & 4 ? i.mode : dir ? S_DIR | 0755 : S_REG | 0644;
@@ -213,13 +222,14 @@ static u32 device_kind(const char *real)
     if (!strcmp(real, "null")) return F_NULL;
     if (!strcmp(real, "zero")) return F_ZERO;
     if (!strcmp(real, "random") || !strcmp(real, "urandom")) return F_RANDOM;
-    if (!strcmp(real, "tty") || !strcmp(real, "ttys000") || !strcmp(real, "console")) return F_TTY;
+    if (!strcmp(real, "tty") || !strcmp(real, "ttys000")) return F_TTY;
+    if (!strcmp(real, "console")) return F_CONSOLE;
     return ~0u;
 }
 
 static void device_stat(u32 kind, Stat *s)
 {
-    static const u32 rdev[] = {[F_TTY] = 0x10000000, [F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000};
+    static const u32 rdev[] = {[F_TTY] = 0x10000000, [F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000, [F_CONSOLE] = 0};
     *s = (Stat){.ino = 300 + kind, .mode = 0020666, .nlink = 1};
     if (kind == F_PIPE) s->mode = 0010600;
     else if (kind == F_SOCKET) s->mode = 0140666;
@@ -272,7 +282,7 @@ static void put_stat(const Stat *s, u64 to)
         i32 blksize;
         u32 flags, gen, spare;
         i64 qspare[2];
-    } o = {s->dev, (u16)s->mode, (u16)s->nlink, s->ino, 501, 20, (u32)s->rdev, 0};
+    } o = {s->dev, (u16)s->mode, (u16)s->nlink, s->ino, s->uid, s->gid, (u32)s->rdev, 0};
     const i64 t[4] = {s->atime, s->mtime, s->ctime, s->btime};
     for (u32 i = 0; i < 4; i++) o.t[i * 2] = t[i] / 1000000000, o.t[i * 2 + 1] = t[i] % 1000000000;
     o.size = (i64)s->size;
@@ -322,7 +332,12 @@ Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
         f = file_new(h, type == S_DIR ? F_DIR : type == S_LNK ? F_LINK : F_FILE, flags & ~(O_CREAT | O_TRUNC | O_EXCL), real, nullptr);
     }
     i32 fd = fd_add(f, flags & O_CLOEXEC, 0);
-    return fd < 0 ? fail(EMFILE) : ok((u64)fd);
+    if (fd < 0) return fail(EMFILE);
+    if (flags & (O_SHLOCK | O_EXLOCK) && f->kind == F_FILE) {
+        Ret r = file_flock(f, (flags & O_EXLOCK ? 2 : 1) | (flags & O_NONBLOCK ? 4 : 0));
+        if (r.err) return fd_close(fd), r;
+    }
+    return ok((u64)fd);
 }
 
 static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
@@ -331,7 +346,9 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
     if (!f) return fail(EBADF);
     n = min(n, 1ull << 30);
     switch (f->kind) {
-    case F_NULL: return ok(write ? n : 0);
+    case F_NULL:
+        if (write && trace) tracef("[%u] says %.*s\n", task->pid, (int)n, (char *)buf);
+        return ok(write ? n : 0);
     case F_ZERO:
         if (!write) memset(buf, 0, n);
         return ok(n);
@@ -339,6 +356,9 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
         if (!write) BCryptGenRandom(nullptr, buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
         return ok(n);
     case F_DIR: return fail(EISDIR);
+    case F_CONSOLE:
+        if (write) tracef("%.*s", (int)n, (char *)buf);
+        return ok(write ? n : 0);
     }
     vm_touch(buf, n);
     if (f->kind != F_FILE) return write ? sock_write(f, buf, n, 0) : sock_read(f, buf, n, 0);
@@ -385,10 +405,8 @@ static Ret rwv(i32 fd, const u64 *iov, u32 n, const i64 *at, bool write)
     return ok(total);
 }
 
-static Ret seek(i32 fd, i64 off, u32 whence)
+Ret file_seek(File *f, i64 off, u32 whence)
 {
-    File *f = file_get(fd);
-    if (!f) return fail(EBADF);
     if (f->kind == F_DIR) {
         f->dir_pos = f->dir_len = 0;
         f->dir_end = false;
@@ -568,7 +586,7 @@ static Ret set_mode(HANDLE h, u32 mode)
     i32 err = stat_handle(h, &s);
     if (err) return fail(err);
     u32 v = (s.mode & S_FMT) | (mode & 07777);
-    NTSTATUS st = set_lxmod(h, v);
+    NTSTATUS st = set_lx(h, LX_MODE, v);
     return st < 0 ? fail(nt_errno(st)) : ok(0);
 }
 
@@ -600,6 +618,14 @@ static Ret on_path(i32 dir, const char *path, bool follow, ACCESS_MASK access, R
     return r;
 }
 
+static Ret owner_fn(HANDLE h, const void *p)
+{
+    const u32 *v = p;
+    NTSTATUS st = v[0] == ~0u ? 0 : set_lx(h, LX_UID, v[0]);
+    if (st >= 0 && v[1] != ~0u) st = set_lx(h, LX_GID, v[1]);
+    return st < 0 ? fail(nt_errno(st)) : ok(0);
+}
+
 static Ret mode_fn(HANDLE h, const void *p) { return set_mode(h, *(const u32 *)p); }
 static Ret times_fn(HANDLE h, const void *p) { return set_times(h, p); }
 
@@ -624,8 +650,8 @@ static Ret control(i32 fd, u32 cmd, u64 arg)
     case 2: task->fds[fd].cloexec = arg & 1; return ok(0);
     case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
     case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
-    case 7: *(u16 *)(arg + 20) = 2; return ok(0);
-    case 8: case 9: case 10: case 42: case 44: case 45: case 48: case 51: case 62: case 73: case 85: case 90: case 91: case 92: case 99: case 104: return ok(0);
+    case 7: case 8: case 9: case 10: case 66: case 90: case 91: case 92: case 93: case 94: return file_lock(f, cmd, arg);
+    case 42: case 44: case 45: case 48: case 51: case 62: case 73: case 85: case 95: case 99: case 104: return ok(0);
     case 50: case 102: snprintf((char *)arg, 1024, "/%s", f->path); return ok(0);
     case 59: case 61: case 83: case 97: *(u64 *)arg = ~0ull; return ok(0);
     case 98: return ok(0);
@@ -688,8 +714,8 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 
         }
     if (common & 0x2000) memset(p, 0, 16), p += 16;
     if (common & 0x4000) memset(p, 0, 32), p += 32;
-    if (common & 0x8000) PUT(u32, 501);
-    if (common & 0x10000) PUT(u32, 20);
+    if (common & 0x8000) PUT(u32, s->uid);
+    if (common & 0x10000) PUT(u32, s->gid);
     if (common & 0x20000) PUT(u32, s->mode);
     if (common & 0x40000) PUT(u32, 0);
     if (common & 0x80000) PUT(u32, 0);
@@ -870,6 +896,14 @@ static Ret read_link(i32 dir, const char *path, char *buf, u64 size)
     return n < 0 ? fail(-n) : ok((u64)n);
 }
 
+static void shm_path(char out[1100], const char *name)
+{
+    char *p = out + sprintf(out, SHM "/");
+    if (*name == '/') name++;
+    for (; *name && p < out + 1000; name++) *p++ = *name == '/' ? '_' : *name;
+    *p = 0;
+}
+
 Ret file_call(u32 n, const u64 *a, bool *known)
 {
     i32 fd = (i32)a[0];
@@ -887,6 +921,17 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 540: return rwv(fd, (const u64 *)a[1], (u32)a[2], (const i64 *)&a[3], false);
     case 541: return rwv(fd, (const u64 *)a[1], (u32)a[2], (const i64 *)&a[3], true);
     case 5: case 398: return do_open(AT_FDCWD, p0, (u32)a[1], (u32)a[2]);
+    case 441: return do_open(AT_FDCWD, p0, (u32)a[3], (u32)a[4]);
+    case 484: return do_open(AT_FDCWD, p0, (u32)a[3], (u32)a[6]);
+    case 442: return file_call(6, a, known);
+    case 485: return file_call(4, (u64[]){a[0], a[2], a[3]}, known);
+    case 486: return file_call(154, (u64[]){a[0], a[2], a[3], a[4]}, known);
+    case 487: return file_call(121, (u64[]){a[0], a[2], a[3]}, known);
+    case 266: case 267: {
+        char path[1100];
+        shm_path(path, p0);
+        return n == 266 ? do_open(AT_FDCWD, path, (u32)a[1], (u32)a[2]) : file_call(10, (u64[]){(u64)path}, known);
+    }
     case 463: case 464: return do_open(fd, p1, (u32)a[2], (u32)a[3]);
     case 216: return do_open(AT_FDCWD, p0, (u32)a[1], (u32)a[4]);
     case 6: case 399: {
@@ -903,7 +948,12 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & 0x20), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);
-    case 16: case 34: case 35: case 123: case 364: case 468: return ok(0);
+    case 16: case 364: return on_path(AT_FDCWD, p0, n == 16, FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[1], (u32)a[2]});
+    case 468: return on_path(fd, p1, !(a[4] & 0x20), FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[2], (u32)a[3]});
+    case 123:
+        if (!(f = file_get(fd))) return fail(EBADF);
+        return f->kind == F_FILE || f->kind == F_DIR ? owner_fn(f->h, (u32[]){(u32)a[1], (u32)a[2]}) : ok(0);
+    case 34: case 35: return ok(0);
     case 33: return access_path(AT_FDCWD, p0, (u32)a[1]);
     case 466: return access_path(fd, p1, (u32)a[2]);
     case 41: return (f = file_get(fd)) ? ok((u64)fd_add(f, false, 0)) : fail(EBADF);
@@ -917,7 +967,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 60: mode = task->umask; task->umask = (u32)a[0] & 0777; return ok(mode);
     case 92: case 406: return control(fd, (u32)a[1], a[2]);
     case 95: case 408: case 187: return file_get(fd) ? ok(0) : fail(EBADF);
-    case 131: return ok(0);
+    case 131: return (f = file_get(fd)) ? file_flock(f, (u32)a[1]) : fail(EBADF);
     case 128: return move_path(AT_FDCWD, p0, AT_FDCWD, p1, 0);
     case 465: return move_path(fd, p1, (i32)a[2], (const char *)a[3], 0);
     case 488: return move_path(fd, p1, (i32)a[2], (const char *)a[3], (u32)a[4]);
@@ -929,7 +979,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
         if (n == 138) return on_path(AT_FDCWD, p0, true, FILE_WRITE_ATTRIBUTES, times_fn, tv ? t : nullptr);
         return (f = file_get(fd)) ? set_times(f->h, tv ? t : nullptr) : fail(EBADF);
     }
-    case 199: return seek(fd, (i64)a[1], (u32)a[2]);
+    case 199: return (f = file_get(fd)) ? file_seek(f, (i64)a[1], (u32)a[2]) : fail(EBADF);
     case 200: return on_path(AT_FDCWD, p0, true, GENERIC_WRITE, truncate_handle, &a[1]);
     case 201: return (f = file_get(fd)) ? truncate_handle(f->h, &a[1]) : fail(EBADF);
     case 220: return attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
@@ -939,6 +989,10 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);
     case 221: case 229: case 524: return ok(0);
     case 234: case 235: return fail(ENOATTR);
+    case 242: case 245:
+        if (a[1] == 0x40084A6A) return *(u64 *)a[2] = 0, ok(0);
+        tracef("[%u] fsctl %llx\n", task->pid, a[1]);
+        return fail(ENOTTY);
     case 236: case 237: return ok(0);
     case 238: case 239: return fail(ENOATTR);
     case 240: case 241: return ok(0);

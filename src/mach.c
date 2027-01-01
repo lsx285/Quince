@@ -5,8 +5,8 @@ typedef struct {
     Msg *m;
     const u8 *in;
     u8 *out;
-    Port *port[3];
-    u8 carried[3];
+    Port *port[32];
+    u8 carried[32];
     u32 nports;
     u32 data_size;
     void *data;
@@ -72,7 +72,7 @@ static u32 task_info(Call *c, Task *t)
         words = 2;
         break;
     case 15: {
-        u32 a[8] = {501, 501, 20, 501, 20, t->pid, 100000, t->pid};
+        u32 a[8] = {t->cred.auid, t->cred.euid, t->cred.egid, t->cred.uid, t->cred.gid, t->pid, t->cred.asid, t->pid};
         memcpy(w, a, 32);
         words = 8;
         break;
@@ -206,6 +206,7 @@ static u32 port_call(Call *c, Task *t, u32 id)
         c->carried[c->nports++] = carried;
         return 0;
     case 3217: return port_status(c, t);
+    case 3240: put64(c, 0); return 0;
     case 3218:
         if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;
         if (arg32(c, 4) == 1) e->port->qlimit = arg32(c, 12);
@@ -221,6 +222,8 @@ static u32 port_call(Call *c, Task *t, u32 id)
     }
     return MIG_BAD_ID;
 }
+
+static Port *host_of(const Task *t) { return t->cred.euid ? K->host : K->host_priv; }
 
 static u32 task_call(Call *c, Task *t, u32 id)
 {
@@ -239,11 +242,22 @@ static u32 task_call(Call *c, Task *t, u32 id)
         c->data_size = n;
         return 0;
     }
-    case 3403: return 0;
+    case 3403:
+        if (c->m->ndesc != countof(t->registered)) return KERN_INVALID_ARGUMENT;
+        for (u32 i = 0; i < countof(t->registered); i++) {
+            if (t->registered[i]) drop_right(t->registered[i], MOVE_SEND);
+            t->registered[i] = c->m->desc[i].port;
+            c->m->desc[i].port = nullptr;
+        }
+        if (t == K->init) wake_all(&K->init);
+        return 0;
+    case 3404:
+        for (u32 i = 0; i < countof(t->registered); i++) put_port(c, t->registered[i]);
+        return 0;
     case 3405: return task_info(c, t);
     case 3409:
         if (a >= countof(t->special)) return KERN_INVALID_ARGUMENT;
-        put_port(c, a == 1 ? t->self : a == 2 ? K->host : t->special[a]);
+        put_port(c, a == 1 ? t->self : a == 2 ? host_of(t) : t->special[a]);
         return 0;
     case 3410:
         if (a >= countof(t->special)) return KERN_INVALID_ARGUMENT;
@@ -251,7 +265,7 @@ static u32 task_call(Call *c, Task *t, u32 id)
         t->special[a] = c->m->desc[0].port;
         c->m->desc[0].port = nullptr;
         return 0;
-    case 3413: return 0;
+    case 3413: case 3420: return 0;
     case 3418: put_port(c, port_new(PORT_SEMAPHORE, arg32(c, 4))); return 0;
     case 3419:
         if (c->m->desc[0].port) port_destroy(c->m->desc[0].port);
@@ -360,8 +374,20 @@ static u32 host_call(Call *c, Port *host, u32 id)
     case 202: put32(c, PAGE); return 0;
     case 206: put_port(c, K->clock[a == 1]); return 0;
     case 412:
-        if (!host->object) return KERN_INVALID_ARGUMENT;
-        put_port(c, nullptr);
+        a = arg32(c, 4);
+        if (!host->object || a >= countof(K->host_special)) return KERN_INVALID_ARGUMENT;
+        put_port(c, a == 1 ? K->host : a == 2 ? K->host_priv : K->host_special[a]);
+        return 0;
+    case 413:
+        if (!host->object || a >= countof(K->host_special)) return KERN_INVALID_ARGUMENT;
+        if (K->host_special[a]) drop_right(K->host_special[a], MOVE_SEND);
+        K->host_special[a] = c->m->desc[0].port;
+        c->m->desc[0].port = nullptr;
+        return 0;
+    case 414: return 0;
+    case 415:
+        for (u32 i = 0; i < 32; i++) put_port(c, nullptr);
+        put32(c, 0);
         return 0;
     }
     return MIG_BAD_ID;
@@ -521,7 +547,7 @@ static u32 locked_trap(u32 n, const u64 *a)
     case 26: return give_right(task, port_new(PORT_MSG, 0), RIGHT_RECEIVE);
     case 27: return give_right(task, self->self, RIGHT_SEND);
     case 28: return give_right(task, task->self, RIGHT_SEND);
-    case 29: return give_right(task, K->host, RIGHT_SEND);
+    case 29: return give_right(task, host_of(task), RIGHT_SEND);
     case 91: {
         Port *p = timer_new(task);
         u32 name = give_right(task, p, RIGHT_RECEIVE);
@@ -566,8 +592,10 @@ static u32 locked_trap(u32 n, const u64 *a)
         e->port->context = n == 41 ? a[2] : 0;
         return 0;
     case 50:
-        if (!self->reply) {
+        if (!self->reply || self->reply->dead) {
+            if (self->reply) port_unref(self->reply);
             self->reply = port_new(PORT_MSG, 0);
+            port_ref(self->reply);
             return give_right(task, self->reply, RIGHT_RECEIVE);
         }
         return self->reply->name;
@@ -591,6 +619,13 @@ static u32 locked_trap(u32 n, const u64 *a)
         return 0;
     }
     }
+    if (n == 51) return 0;
+    if (n == 44 || n == 45) {
+        Task *t = task_find((u32)a[1]);
+        *(u32 *)a[2] = t && t->self ? give_right(task, t->self, RIGHT_SEND) : 0;
+        return *(u32 *)a[2] ? 0 : KERN_FAILURE;
+    }
+    if (n == 88) return KERN_NOT_SUPPORTED;
     tracef("[%u] trap %u is missing\n", task->pid, n);
     return KERN_NOT_SUPPORTED;
 }

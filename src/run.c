@@ -12,9 +12,10 @@ const char *call_name(u32 n) { return n < countof(names) && names[n] ? names[n] 
 void tracef(const char *fmt, ...)
 {
     char b[2048];
+    int k = trace && *fmt == '[' && self ? snprintf(b, sizeof b, "%llu.%llu ", mach_time() / 1000, self->tid) : 0;
     va_list a;
     va_start(a, fmt);
-    int n = vsnprintf(b, sizeof b, fmt, a);
+    int n = k + vsnprintf(b + k, sizeof b - (size_t)k, fmt, a);
     va_end(a);
     DWORD done;
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)min(n, (int)sizeof b - 1), &done, nullptr);
@@ -49,6 +50,8 @@ static void call(Cpu *c)
         else if (c->x[3] == 3) c->x[0] = c->tpidrro;
         return;
     }
+    if (!n) n = (i64)a[0], memmove(a, c->x + 1, 56);
+    if (trace) self->number = (i32)n, memcpy(self->call, a, sizeof self->call);
     if (n < 0) {
         if (n == -3) {
             c->x[0] = mach_time();
@@ -58,7 +61,6 @@ static void call(Cpu *c)
         if (trace) tracef("[%u] trap %lld(%llx, %llx, %llx, %llx) = %llx\n", task->pid, -n, a[0], a[1], a[2], a[3], c->x[0]);
         return;
     }
-    if (!n) n = (i64)a[0], memmove(a, c->x + 1, 56);
     c->arg0 = c->x[0];
     c->arg1 = c->x[1];
     c->flags0 = c->nzcv;
@@ -88,9 +90,8 @@ void cpu_event(Cpu *c)
         files_release();
     } else if (c->stop) {
         tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
-        lock();
-        signal_task(task, c->stop == STOP_BRK ? 5 : 4, self);
-        unlock();
+        if (task->pid == 1) dump(c), task_exit(5);
+        signal_fault(c->stop == STOP_BRK ? 5 : 4);
     }
     c->stop = c->irq = 0;
     if (signal_due(self)) signal_deliver(c);
@@ -121,7 +122,5 @@ void watch_crashes(void) { AddVectoredExceptionHandler(0, on_crash); }
 void guest_trap(Cpu *c, u64 at)
 {
     c->fault = at;
-    lock();
-    signal_task(task, 11, self);
-    unlock();
+    signal_fault(11);
 }

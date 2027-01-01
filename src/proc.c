@@ -32,9 +32,23 @@ static const Node nodes[] = {
     {"kern.hv_support", nullptr, 0, NUM},
     {"kern.hv_vmm_present", nullptr, 0, NUM},
     {"kern.willshutdown", nullptr, 0, NUM},
-    {"kern.bootargs", "", 0, STR},
+    {"kern.bootargs", "ignition_level=0", 0, STR},
+    {"kern.bootuuid", "3E1E5D0C-27A3-4B0E-9C55-5175696E6365", 0, STR},
     {"kern.tcsm_available", nullptr, 0, NUM},
     {"kern.tcsm_enable", nullptr, 0, NUM},
+    {"kern.minimalboot", nullptr, 0, NUM},
+    {"kern.serverperfmode", nullptr, 0, NUM},
+    {"kern.dyld_flags", nullptr, 0, NUM},
+    {"kern.netboot", nullptr, 1, NUM},
+    {"security.mac.lockdown_mode_state_public", nullptr, 0, NUM},
+    {"kern.bootobjectspath", "", 0, STR},
+    {"security.mac.amfi.allow_only_platform_code", nullptr, 0, NUM},
+    {"hw.mempath", "", 0, STR},
+    {"kern.osreleasetype", "User", 0, STR},
+    {"kern.willuserspacereboot", nullptr, 0, NUM},
+    {"kern.wq_max_threads", nullptr, 512, NUM},
+    {"kern.hostid", nullptr, 0, NUM, 1, 11},
+    {"kern.initproc_spawned", nullptr, 0, NUM},
     {"kern.singleuser", nullptr, 0, NUM},
     {"kern.iossupportversion", "27.3", 0, STR},
     {"kern.development", nullptr, 0, NUM},
@@ -71,6 +85,8 @@ static const Node nodes[] = {
     {"hw.memsize", nullptr, ~0ull - 1, NUM64, 6, 24},
     {"hw.memsize_usable", nullptr, ~0ull - 1, NUM64},
     {"hw.targettype", "J274", 0, STR},
+    {"hw.target", "J274AP", 0, STR},
+    {"hw.osenvironment", "", 0, STR},
     {"hw.optional.arm64", nullptr, 1, NUM},
     {"hw.optional.floatingpoint", nullptr, 1, NUM},
     {"hw.optional.neon", nullptr, 1, NUM},
@@ -141,7 +157,7 @@ static Ret process_args(u32 pid, u64 old, u64 len)
 
 static void kinfo(const Task *t, u8 *k)
 {
-    u32 parent = t->parent ? t->parent->pid : 0, ids[4] = {501, 501, 20, 20};
+    u32 parent = t->parent ? t->parent->pid : 0, ids[4] = {t->cred.uid, t->cred.suid, t->cred.gid, t->cred.sgid};
     u64 start[2] = {t->start / 1000000, t->start % 1000000};
     memset(k, 0, 648);
     memcpy(k, start, 16);
@@ -150,7 +166,7 @@ static void kinfo(const Task *t, u8 *k)
     memcpy(k + 40, &t->pid, 4);
     strncpy((char *)k + 243, leaf(t), 16);
     memcpy(k + 392, ids, 4);
-    memcpy(k + 420, ids + 1, 4);
+    memcpy(k + 420, &t->cred.euid, 4);
     memcpy(k + 560, &parent, 4);
     memcpy(k + 564, &t->pgid, 4);
 }
@@ -224,6 +240,61 @@ static Ret map_with_linking(const u8 *regions, u32 count, const u8 *info, u32 si
     return fail(ENOTSUP);
 }
 
+static Ret coalition(u32 op, u64 *id, u32 flags)
+{
+    (void)flags;
+    if (op != 1) return ok(0);
+    lock();
+    *id = ++K->next_coalition + 1;
+    unlock();
+    return ok(0);
+}
+
+static Ret change_ids(u32 n, const u64 *a)
+{
+    Cred *c = &task->cred;
+    u32 v = (u32)a[0], w = (u32)a[1];
+    if (c->euid && n != 183 && n != 182 && v != c->uid && v != c->gid) return fail(EPERM);
+    switch (n) {
+    case 23: c->uid = c->euid = c->suid = v; break;
+    case 181: c->gid = c->egid = c->sgid = v; break;
+    case 183: c->euid = v; break;
+    case 182: c->egid = v; break;
+    case 126:
+        if (v != ~0u) c->uid = v;
+        if (w != ~0u) c->euid = c->suid = w;
+        break;
+    case 127:
+        if (v != ~0u) c->gid = v;
+        if (w != ~0u) c->egid = c->sgid = w;
+    }
+    return ok(0);
+}
+
+static Ret audit_call(u32 n, const u64 *a)
+{
+    Cred *c = &task->cred;
+    u32 *v = (u32 *)a[0];
+    switch (n) {
+    case 353: *v = c->auid; return ok(0);
+    case 354: c->auid = *v; return ok(0);
+    case 357:
+        if (a[1] < 48) return fail(EOVERFLOW);
+        memset(v, 0, 48);
+        v[0] = c->auid;
+        v[4] = 4;
+        v[9] = c->asid;
+        return ok(0);
+    case 358:
+        if (a[1] < 48) return fail(EINVAL);
+        c->auid = v[0];
+        if (v[9] == ~0u) v[9] = 100000 + task->pid;
+        c->asid = v[9];
+        return ok(0);
+    }
+    return fail(ENOSYS);
+}
+
 static Ret code_sign(u32 op, u64 buf, u64 size)
 {
     switch (op) {
@@ -254,18 +325,19 @@ static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
     Task *t = task_find(pid ? pid : task->pid);
     if (call == 2 && t) {
         u32 parent = t->parent ? t->parent->pid : 0;
-        u64 start[2] = {t->start / 1000000, t->start % 1000000};
+        u64 start[2] = {t->start / 1000000, t->start % 1000000}, id[7] = {0, 0, t->pid, parent, t->pid};
         r = fail(EINVAL);
         switch (flavor) {
-        case 2: case 3: {
-            u32 w[12] = {0x4000, t->state == TASK_ZOMBIE ? 5 : 2, 0, t->pid, parent, 501, 20, 501, 20, 501, 20};
+        case 2: case 3: case 18: {
+            u32 w[12] = {0x4000, t->state == TASK_ZOMBIE ? 5 : 2, 0, t->pid, parent, t->cred.euid, t->cred.egid, t->cred.uid, t->cred.gid, t->cred.suid, t->cred.sgid};
             memcpy(b, w, 48);
             strncpy((char *)b + 48, leaf(t), 15);
             strncpy((char *)b + 64, leaf(t), 31);
             memcpy(b + 96, &t->nfds, 4);
             memcpy(b + 100, &t->pgid, 4);
             memcpy(b + 120, start, 16);
-            n = flavor == 2 ? 232 : 136;
+            if (flavor == 18) memcpy(b + 136, id, 56);
+            n = flavor == 2 ? 232 : flavor == 3 ? 136 : 192;
             break;
         }
         case 4: n = 96; break;
@@ -277,19 +349,18 @@ static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
             return r;
         }
         case 13: {
-            u32 s[4] = {t->pid, parent, t->pgid, 2}, ids[7] = {0x4000, 501, 20, 501, 20, 501, 20};
+            u32 s[4] = {t->pid, parent, t->pgid, 2}, ids[7] = {0x4000, t->cred.euid, t->cred.egid, t->cred.uid, t->cred.gid, t->cred.suid, t->cred.sgid};
             memcpy(b, s, 16);
             strncpy((char *)b + 16, leaf(t), 15);
             memcpy(b + 32, ids, 28);
             n = 64;
             break;
         }
-        case 17: {
-            u64 id[7] = {t->pid, t->pid, t->pid, 0, parent};
+        case 17:
             memcpy(b, id, 56);
             n = 56;
             break;
-        }
+        case 20: n = 40; break;
         }
         if (n && size >= n) memcpy((void *)buf, b, n), r = ok(n);
         else if (n) r = fail(ENOMEM);
@@ -401,9 +472,22 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     if (known = true, r = task_call(c, n, a, &known), known) return r;
     switch (n) {
     case 286: if (a[0]) *(u32 *)a[0] = 501, *(u32 *)a[1] = 20; return fail(ESRCH);
-    case 24: case 25: return ok(501);
-    case 43: case 47: return ok(20);
-    case 79: if (a[0]) *(u32 *)a[1] = 20; return ok(1);
+    case 24: return ok(task->cred.uid);
+    case 25: return ok(task->cred.euid);
+    case 47: return ok(task->cred.gid);
+    case 43: return ok(task->cred.egid);
+    case 23: case 181: case 183: case 182: case 126: case 127: return change_ids(n, a);
+    case 79: if (a[0]) *(u32 *)a[1] = task->cred.gid; return ok(1);
+    case 80: case 243: return ok(0);
+    case 353: case 354: case 355: case 356: case 357: case 358: return audit_call(n, a);
+    case 428: {
+        lock();
+        if (!K->session) K->session = port_new(PORT_FILE, 0);
+        u32 name = give_right(task, K->session, RIGHT_SEND);
+        unlock();
+        return ok(name);
+    }
+    case 429: return ok(task->cred.asid);
     case 65: case 75: case 78: case 203: case 204: case 324: case 325: return ok(0);
     case 73: return vm_unmap(a[0], a[1]) ? fail(EINVAL) : ok(0);
     case 74: return vm_protect(a[0], a[1], (u32)a[2] & 7) ? fail(ENOMEM) : ok(0);
@@ -423,6 +507,20 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 294: if (a[0] + 1 > 1) *(u64 *)a[0] = cache_base; return ok(0);
     case 327: return ok(0);
+    case 36: case 322: case 440: case 445: case 446: case 454: case 444: case 535: case 552: return ok(0);
+    case 49: strncpy((char *)a[0], task->login, a[1]); return ok(0);
+    case 50: strncpy(task->login, (const char *)a[0], sizeof task->login - 1); return ok(0);
+    case 293:
+        if (a[0] & 2) {
+            lock();
+            sleep_on(&K->directory, FOREVER);
+            unlock();
+            return fail(EINTR);
+        }
+        return ok(0);
+    case 142: memcpy((void *)a[0], "\x3E\x1E\x5D\x0C\x27\xA3\x4B\x0E\x9C\x55Quince", 16); return ok(0);
+    case 458: return coalition((u32)a[0], (u64 *)a[1], (u32)a[2]);
+    case 459: return ok(0);
     case 494: return fail(ESRCH);
     case 334: case 423: {
         i32 e = semaphore_sleep((u32)a[0], (u32)a[1], a[2], a[3], (i64)a[4], (u32)a[5]);
@@ -451,7 +549,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
             *(u64 *)((u64 *)a[2])[1] = 0x1FF;
             return ok(0);
         }
-        if (!strcmp(policy, "Sandbox")) return ok(0);
+        if (!strcmp(policy, "Sandbox") || !strcmp(policy, "Quarantine")) return ok(0);
         tracef("mac_syscall %s %llu\n", policy, a[1]);
         return fail(ENOSYS);
     }
@@ -460,7 +558,13 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         return fail(ENOENT);
     }
     case 38: return fail(ENOSYS);
-    case 483: return fail(EPERM);
+    case 483: {
+        constexpr u32 allowed = 0x6F;
+        u32 *v = (u32 *)a[1];
+        if (!a[0]) return *v & ~allowed ? fail(EPERM) : ok(0);
+        *v = allowed;
+        return ok(0);
+    }
     case 478: return ok(0);
     case 500: return file_random(a[0], a[1]);
     case 521: tracef("abort: %s\n", (const char *)a[4]); dump(c); task_exit(6);

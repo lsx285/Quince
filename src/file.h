@@ -2,10 +2,10 @@
 #include "kern.h"
 #include "errno.h"
 
-enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM };
+enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM, F_CONSOLE };
 enum {
     O_ACCMODE = 3, O_NONBLOCK = 4, O_APPEND = 8, O_NOFOLLOW = 0x100, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800, O_EVTONLY = 0x8000,
-    O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_NOFOLLOW_ANY = 0x20000000,
+    O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_SHLOCK = 0x10, O_EXLOCK = 0x20, O_NOFOLLOW_ANY = 0x20000000,
     AT_FDCWD = -2, FDS = 10240,
 };
 
@@ -17,13 +17,17 @@ struct File {
     u32 dir_pos, dir_len;
     bool dir_end, away, lock;
     u64 cookie;
+    struct {
+        u64 ino;
+        u32 refs;
+    } *open;
     char path[];
 };
 
 typedef struct {
     u64 ino, size, alloc, rdev;
     i64 atime, mtime, ctime, btime;
-    u32 mode, nlink, attrs, dev;
+    u32 mode, nlink, attrs, dev, uid, gid;
 } Stat;
 
 File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj);
@@ -38,10 +42,16 @@ i32 fd_close(i32 fd);
 Ret do_open(i32 dir, const char *path, u32 flags, u32 mode);
 Ret change_dir(const char *path);
 i32 path_at(i32 dir, const char *path, bool follow, char *real);
+#define SHM "/private/var/run/quince.shm"
+
 Ret file_call(u32 n, const u64 *a, bool *known);
 i32 stat_handle(HANDLE h, Stat *s);
 i32 stat_path(i32 dir, const char *path, bool follow, Stat *s);
 Ret file_random(u64 buf, u64 n);
+Ret file_seek(File *f, i64 off, u32 whence);
+Ret file_lock(File *f, u32 cmd, u64 arg);
+Ret file_flock(File *f, u32 op);
+void locks_drop(u64 ino, const void *owner);
 
 Sock *sock_new(u32 type);
 void sock_pair(Sock *a, Sock *b);

@@ -675,6 +675,7 @@ static bool across(Cpu *c, u32 i)
 static bool three_diff(Cpu *c, u32 i, bool scalar)
 {
     u32 q = scalar ? 0 : i >> 30 & 1, u = i >> 29 & 1, sz = i >> 22 & 3, op = i >> 12 & 15, bits = 8u << sz, k = scalar ? 1 : 8 >> sz, h = q ? 8 >> sz : 0;
+    if (scalar && (u || op < 9 || !(op & 1))) return false;
     V n = c->v[i >> 5 & 31], m = c->v[i >> 16 & 31], r = {}, *rd = &c->v[i & 31];
     if (op == 14 && !u) {
         if (sz == 0) for (u32 e = 0; e < 8; e++) r.h[e] = (u16)poly8(n.b[e + h], m.b[e + h]);

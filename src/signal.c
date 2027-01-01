@@ -14,7 +14,7 @@ bool signal_due(const Thread *t) { return due(t); }
 
 void signal_task(Task *t, u32 sig, Thread *to)
 {
-    if (!sig || t->state != TASK_LIVE || t == K->init) return;
+    if (!sig || t->state != TASK_LIVE || t == K->kernel) return;
     for (Note *n = t->notes; n; n = n->peer)
         if (n->filter == -6 && n->ident == sig) {
             n->data++;
@@ -31,6 +31,14 @@ void signal_task(Task *t, u32 sig, Thread *to)
         else wake_all(&t->control);
         return;
     }
+}
+
+void signal_fault(u32 sig)
+{
+    lock();
+    if (self->sigmask & BIT(sig) || task->act[sig].handler == 1) task->act[sig].handler = 0, self->sigmask &= ~BIT(sig);
+    signal_task(task, sig, self);
+    unlock();
 }
 
 typedef struct {
@@ -156,7 +164,7 @@ static Ret send(i32 pid, u32 sig)
     u32 hits = 0;
     lock();
     for (Task *t = K->tasks; t; t = t->next) {
-        if (t == K->init || t->state != TASK_LIVE) continue;
+        if (t->pid < 2 || t->state != TASK_LIVE) continue;
         if (pid > 0 ? t->pid != (u32)pid : t->pgid != (pid == 0 ? task->pgid : (u32)-pid) && pid != -1) continue;
         if (pid == -1 && t == task) continue;
         hits++;

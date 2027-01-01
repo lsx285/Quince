@@ -185,6 +185,7 @@ static void begin(Job *j)
         c.x[0] = j->from->pid;
         c.x[1] = 1;
         c.nzcv &= ~FC;
+        c.stop = c.irq = 0;
         self->sigmask = j->thread.sigmask;
         self->pthread = j->thread.pthread;
         self->alt_sp = j->thread.alt_sp;
@@ -220,7 +221,7 @@ void guest_main(const wchar_t *dir)
     kernel_open();
     load_shared();
     lock();
-    task = K->init;
+    task = K->kernel;
     self = thread_alloc(task);
     self->sigmask = ~0u;
     Host *h = kalloc(sizeof *h);
@@ -341,19 +342,28 @@ static void port_actions(Task *t, const u8 *p)
         const u32 *a = (const u32 *)(p + 8 + i * 24);
         Port *port = nullptr;
         u8 carried;
-        if (a[2] && take_right(task, a[2], COPY_SEND, &port, &carried)) continue;
         u32 which = a[5];
+        if (trace) tracef("[%u] port action %u mask %x name %x which %u\n", task->pid, a[0], a[1], a[2], which);
+        if (a[2] && take_right(task, a[2], COPY_SEND, &port, &carried)) continue;
         if (a[0] == 0 && which < countof(t->special)) {
             if (t->special[which]) drop_right(t->special[which], MOVE_SEND);
             t->special[which] = port;
         } else if (a[0] == 4) {
             u32 k = 0;
-            while (k < 2 && t->registered[k]) k++;
-            t->registered[k] = port;
+            while (k < countof(t->registered) && t->registered[k]) k++;
+            if (k < countof(t->registered)) t->registered[k] = port;
+            else if (port) drop_right(port, carried);
         } else if (port) {
             drop_right(port, carried);
         }
     }
+}
+
+static void spawn_cred(Cred *c, const u32 *p, const u32 *ids)
+{
+    if (!p) return;
+    if (p[0] & 0x10000) c->uid = c->euid = c->suid = ids[0];
+    if (p[0] & 0x20000) c->gid = c->egid = c->sgid = ids[1];
 }
 
 static i32 start(const char *file, char *const *argv, char *const *envp, const u64 *desc, u32 flags, u32 *pid)
@@ -386,6 +396,8 @@ static i32 start(const char *file, char *const *argv, char *const *envp, const u
         memcpy(j->acts, (void *)desc[3], desc[2]);
     }
     if (desc && desc[5]) port_actions(t, (const u8 *)desc[5]);
+    if (desc && desc[11]) spawn_cred(&t->cred, (const u32 *)desc[11] + 1, (const u32 *)desc[11] + 2);
+    if (desc && desc[13]) spawn_cred(&t->cred, (const u32 *)desc[13], (const u32 *)desc[13] + 1);
     unlock();
     snprintf(j->path, sizeof j->path, "%s%s", *path == '/' ? "" : "/", *path == '/' ? path : real);
     pack_args(j, argv, envp);
@@ -516,7 +528,7 @@ static Ret wait_id(u32 type, u32 id, u32 *info, u32 options)
                 info[0] = 20;
                 info[2] = st & 0x7F ? 2 : 1;
                 info[3] = t->pid;
-                info[4] = 501;
+                info[4] = t->cred.uid;
                 info[5] = st & 0x7F ? st & 0x7F : st >> 8;
             }
             if (!(options & 0x20)) unlink_task(t);
@@ -596,7 +608,7 @@ static void CALLBACK process_died(void *arg, BOOLEAN timeout)
         }
     for (Task *t = K->tasks, *next; t; t = next) {
         next = t->next;
-        if (t->parent == K->init && t->state == TASK_ZOMBIE) unlink_task(t);
+        if (t->parent == K->kernel && t->state == TASK_ZOMBIE) unlink_task(t);
     }
     if (!known) K->hosts_starting = 0;
     wake_all(&K->server);
@@ -625,8 +637,51 @@ static void spawn_host(HANDLE job)
 
 static void host_thread(void)
 {
-    self = thread_alloc(K->init);
+    self = thread_alloc(K->kernel);
     self->sigmask = ~0u;
+}
+
+static DWORD WINAPI boot(void *arg)
+{
+    (void)arg;
+    lock();
+    host_thread();
+    unlock();
+    char *argv[] = {"/sbin/launchd", nullptr}, *env[] = {nullptr};
+    u32 pid;
+    i32 err = start(argv[0], argv, env, nullptr, 0, &pid);
+    if (err) die("cannot start launchd (error %d)", err);
+    lock();
+    K->init = task_find(1);
+    K->next_pid = max(K->next_pid, 100);
+    wake_all(&K->init);
+    unlock();
+    return 0;
+}
+
+static void clear_shm(void)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH * 2];
+    WIN32_FIND_DATAW d;
+    swprintf(dir, countof(dir), L"%ls\\private\\var\\run\\quince.shm", root_dir);
+    CreateDirectoryW(dir, nullptr);
+    swprintf(path, countof(path), L"%ls\\*", dir);
+    HANDLE h = FindFirstFileW(path, &d);
+    if (h == INVALID_HANDLE_VALUE) die("cannot list %ls (%lu)", dir, GetLastError());
+    do {
+        swprintf(path, countof(path), L"%ls\\%ls", dir, d.cFileName);
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(path);
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+}
+
+static void open_log(void)
+{
+    char path[MAX_PATH * 3];
+    SECURITY_ATTRIBUTES sa = {sizeof sa, nullptr, TRUE};
+    snprintf(path, sizeof path, "%ls/private/var/log/quince.log", root_dir);
+    K->kernel->log = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, nullptr);
+    SetStdHandle(STD_ERROR_HANDLE, K->kernel->log);
 }
 
 void server_main(const wchar_t *dir)
@@ -640,16 +695,20 @@ void server_main(const wchar_t *dir)
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
     lock();
     host_thread();
-    task = K->init;
+    task = K->kernel;
     K->server = task->winpid = GetCurrentProcessId();
     K->idle = nullptr;
     K->nidle = K->hosts_starting = 0;
     u32 seen = 0;
     u64 busy = mach_time();
     wake_all(&K->stopping);
+    open_log();
+    clear_shm();
+    task->traced = trace = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);
+    CloseHandle(CreateThread(nullptr, 0, boot, nullptr, 0, nullptr));
     for (;;) {
         for (Task *t = K->tasks; t; t = t->next)
-            if (!t->watched && t->winpid && t != K->init) {
+            if (!t->watched && t->winpid && t != K->kernel) {
                 HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, t->winpid);
                 t->watched = true;
                 if (p && t->client) watch(p, t->winpid);
@@ -790,9 +849,15 @@ int client_main(const wchar_t *dir, int argc, char **argv)
     host_thread();
     unlock();
     need_server(root_dir);
+    lock();
+    while (!K->init || !K->init->registered[0]) sleep_on(&K->init, FOREVER);
+    unlock();
     if (GetEnvironmentVariableA("QUINCE_ENV", extra, sizeof extra)) env[countof(env) - 2] = extra;
     lock();
-    task = task_new(K->init);
+    task = task_new(K->kernel);
+    task->cred = LOCAL_USER;
+    strcpy(task->login, "quince");
+    set_port(&task->special[4], K->init->registered[0]);
     task->winpid = GetCurrentProcessId();
     task->client = true;
     task->traced = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);
@@ -841,6 +906,18 @@ void stop_main(const wchar_t *dir)
     unlock();
 }
 
+static void print_stack(HANDLE p, u64 cpu)
+{
+    u64 x[33], frame[2];
+    if (!ReadProcessMemory(p, (void *)cpu, x, sizeof x, nullptr)) return;
+    printf("        %llx %llx", x[32], x[30]);
+    for (u32 i = 0; i < 40 && ReadProcessMemory(p, (void *)x[29], frame, 16, nullptr) && frame[0] > x[29]; i++) {
+        printf(" %llx", frame[1] & ((1ull << 47) - 1));
+        x[29] = frame[0];
+    }
+    putchar('\n');
+}
+
 void list_main(const wchar_t *dir)
 {
     vfs_init(dir);
@@ -849,7 +926,14 @@ void list_main(const wchar_t *dir)
     printf("server %u, idle %u, starting %u\n", K->server, K->nidle, K->hosts_starting);
     for (Task *t = K->tasks; t; t = t->next) {
         printf("%u %s parent %u win %u %s status %x pending %x\n", t->pid, t->path, t->parent ? t->parent->pid : 0, t->winpid, t->state == TASK_LIVE ? "live" : t->state == TASK_ZOMBIE ? "zombie" : "gone", t->status, t->sigpend);
-        for (Thread *h = t->threads; h; h = h->next) printf("    thread %llu win %u waits for %p (%ld) mask %x\n", h->tid, h->wintid, h->chan, (long)((u8 *)h->chan - (u8 *)t), h->sigmask);
+        HANDLE p = t->threads ? OpenProcess(PROCESS_VM_READ, FALSE, t->winpid) : nullptr;
+        for (Thread *h = t->threads; h; h = h->next) {
+            printf("    thread %llu win %u waits for %p mask %x in %s %d", h->tid, h->wintid, h->chan, h->sigmask, h->number < 0 ? "trap" : call_name((u32)h->number), h->number);
+            for (u32 i = 0; i < countof(h->call); i++) printf(" %llx", h->call[i]);
+            putchar('\n');
+            if (p) print_stack(p, h->cpu);
+        }
+        if (p) CloseHandle(p);
     }
     unlock();
 }
