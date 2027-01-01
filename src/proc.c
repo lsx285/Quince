@@ -278,25 +278,51 @@ static Ret change_ids(u32 n, const u64 *a)
     return ok(0);
 }
 
+static void put_audit(const Cred *c, u32 *v)
+{
+    enum { INITIAL = 1, GRAPHIC = 0x10, TTY = 0x20, CONSOLE = 0x2000, AUTHENTICATED = 0x4000 };
+    memset(v, 0, 48);
+    v[0] = c->auid;
+    v[4] = 4;
+    v[9] = c->asid;
+    v[10] = c->aflags | (c->auid == ~0u ? INITIAL : GRAPHIC | TTY | CONSOLE | AUTHENTICATED);
+}
+
+static Ret audit_control(u32 cmd, u32 *v, u32 size)
+{
+    enum { POLICY = 33, SESSION = 32, CONDITION = 37 };
+    if (cmd == POLICY || cmd == CONDITION) {
+        *v = cmd == CONDITION ? 2 : 0;
+        return ok(0);
+    }
+    if (cmd != SESSION) return fail(EINVAL);
+    if (size < 48) return fail(EINVAL);
+    lock();
+    Task *t = K->tasks;
+    while (t && (t->state != TASK_LIVE || t->cred.asid != v[9])) t = t->next;
+    if (t) put_audit(&t->cred, v);
+    unlock();
+    return t ? ok(0) : fail(EINVAL);
+}
+
 static Ret audit_call(u32 n, const u64 *a)
 {
     Cred *c = &task->cred;
     u32 *v = (u32 *)a[0];
     switch (n) {
+    case 351: return audit_control((u32)a[0], (u32 *)a[1], (u32)a[2]);
     case 353: *v = c->auid; return ok(0);
     case 354: c->auid = *v; return ok(0);
     case 357:
         if (a[1] < 48) return fail(EOVERFLOW);
-        memset(v, 0, 48);
-        v[0] = c->auid;
-        v[4] = 4;
-        v[9] = c->asid;
+        put_audit(c, v);
         return ok(0);
     case 358:
         if (a[1] < 48) return fail(EINVAL);
         c->auid = v[0];
         if (v[9] == ~0u) v[9] = 100000 + task->pid;
         c->asid = v[9];
+        c->aflags = v[10];
         return ok(0);
     }
     return fail(ENOSYS);
@@ -486,7 +512,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 23: case 181: case 183: case 182: case 126: case 127: return change_ids(n, a);
     case 79: if (a[0]) *(u32 *)a[1] = task->cred.gid; return ok(1);
     case 80: case 243: return ok(0);
-    case 353: case 354: case 355: case 356: case 357: case 358: return audit_call(n, a);
+    case 351: case 353: case 354: case 355: case 356: case 357: case 358: return audit_call(n, a);
     case 428: case 432: {
         lock();
         if (!K->session) K->session = port_new(PORT_FILE, 0);

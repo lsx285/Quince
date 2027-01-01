@@ -45,12 +45,18 @@ static void reinit(Lock *k)
     k->pre_count = k->pre_l = k->l = k->u = 0;
 }
 
-static Lock *find(u64 at, u32 l, u32 u, u32 s)
+static Lock *find(u64 at, u32 l, u32 u, u32 s, bool rw)
 {
-    Lock **p = slot(at);
-    for (Lock *k = *p; k; k = k->next)
-        if (k->at == at && k->task == task) return k->users++, k;
-    Lock *k = kalloc(sizeof *k);
+    Lock **p = slot(at), *k = *p;
+    while (k && (k->at != at || k->task != task)) k = k->next;
+    if (k && !rw && k->overlap) {
+        reinit(k);
+        k->l = l;
+        k->u = u;
+        k->s = s;
+    }
+    if (k) return k->users++, k;
+    k = kalloc(sizeof *k);
     k->task = task;
     k->at = at;
     reinit(k);
@@ -64,7 +70,7 @@ static Lock *find(u64 at, u32 l, u32 u, u32 s)
 
 static void put(Lock *k)
 {
-    if (--k->users || k->n || k->pre_count) return;
+    if (--k->users || k->n || k->pre_count || k->overlap) return;
     Lock **p = slot(k->at);
     while (*p != k) p = &(*p)->next;
     *p = k->next;
@@ -156,7 +162,7 @@ static bool first_fit(u32 flags) { return (flags & 0x1C0) == 0x80; }
 
 static Ret mutex_wait(u64 at, u32 mgen, u32 ugen, u32 flags)
 {
-    Lock *k = find(at, mgen, ugen, 0);
+    Lock *k = find(at, mgen, ugen, 0, false);
     bool ff = first_fit(flags);
     u32 seq = mgen & COUNT, ret = 0;
     i32 err = 0;
@@ -174,7 +180,7 @@ static Ret mutex_wait(u64 at, u32 mgen, u32 ugen, u32 flags)
 
 static void mutex_drop(u64 at, u32 mgen, u32 ugen, u32 flags)
 {
-    Lock *k = find(at, mgen, ugen, 0);
+    Lock *k = find(at, mgen, ugen, 0, false);
     u32 next = (ugen & COUNT) + INC, bits = (k->high & COUNT) | EBIT | KBIT;
     k->last_unlock = ugen & COUNT;
     Wait *w = k->q[WRITERS];
@@ -251,7 +257,7 @@ static Ret cond_signal(u64 at, u32 cgen, u32 ugen, u32 sgen, bool all, u32 port)
 {
     u32 upto = cgen & COUNT, from = (ugen & COUNT) + INC, bits = 0;
     if ((!port && higher(from, upto)) || higher(sgen, upto)) return fail(EINVAL);
-    Lock *k = find(at, cgen, ugen, sgen);
+    Lock *k = find(at, cgen, ugen, sgen, false);
     update(k, cgen, ugen, sgen);
     if (!all && (k->l & COUNT) != (k->s & COUNT)) {
         Wait *w = k->q[WRITERS], *best = nullptr;
@@ -280,7 +286,7 @@ static Ret cond_wait(u64 cv, u64 lsgen, u32 ugen, u64 mutex, u64 mugen, u32 flag
 {
     u32 sgen = (u32)(lsgen >> 32), cgen = (u32)lsgen, seq = cgen & COUNT, bits = 0, ret = 0;
     if (!higher(seq, sgen)) return fail(EINVAL);
-    Lock *k = find(cv, cgen, ugen, sgen);
+    Lock *k = find(cv, cgen, ugen, sgen, false);
     if (mutex) mutex_drop(mutex, (u32)mugen, (u32)(mugen >> 32), flags);
     update(k, cgen, ugen, sgen);
     Wait *w = k->q[WRITERS];
@@ -317,7 +323,7 @@ static Ret cond_wait(u64 cv, u64 lsgen, u32 ugen, u64 mutex, u64 mugen, u32 flag
 static Ret cond_clear(u64 at, u32 cgen, u32 ugen, u32 sgen, u32 upto, u32 flags)
 {
     bool mutex = flags & 0x2000;
-    Lock *k = find(at, cgen, ugen, mutex ? 0 : sgen);
+    Lock *k = find(at, cgen, ugen, mutex ? 0 : sgen, false);
     if (!mutex) flush(k, upto, false);
     else if (first_fit(flags) && k->pre_count && !higher(k->pre_l, cgen)) k->pre_count = k->pre_l = 0, k->pre_s = SBIT;
     put(k);
@@ -365,7 +371,7 @@ static void check_init(Lock *k, u32 lgen)
 
 static Ret rw_lock(bool write, u64 at, u32 lgen, u32 ugen, u32 wc)
 {
-    Lock *k = find(at, lgen, ugen, wc);
+    Lock *k = find(at, lgen, ugen, wc, true);
     u32 seq = lgen & COUNT, ret = 0;
     i32 err = 0;
     check_init(k, lgen);
@@ -394,7 +400,7 @@ static Ret rw_lock(bool write, u64 at, u32 lgen, u32 ugen, u32 wc)
 
 static Ret rw_unlock(u64 at, u32 lgen, u32 ugen, u32 wc)
 {
-    Lock *k = find(at, lgen, ugen, wc);
+    Lock *k = find(at, lgen, ugen, wc, true);
     u32 upto = lgen & COUNT, diff = (upto - (ugen & COUNT)) >> 8, n = 0, bits = 0;
     if (lower(upto, ugen)) diff = ((ugen & COUNT) - upto) >> 8;
     check_init(k, lgen);

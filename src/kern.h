@@ -81,7 +81,7 @@ typedef struct {
 enum { TASK_LIVE, TASK_ZOMBIE, TASK_GONE };
 
 typedef struct {
-    u32 uid, gid, euid, egid, suid, sgid, auid, asid;
+    u32 uid, gid, euid, egid, suid, sgid, auid, asid, aflags;
 } Cred;
 
 #define LOCAL_USER ((Cred){501, 20, 501, 20, 501, 20, 501, 100000})
