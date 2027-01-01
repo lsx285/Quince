@@ -79,6 +79,24 @@ static u32 vm_alloc(u64 *at, u64 size, u64 mask, u32 flags, u32 prot)
     return KERN_SUCCESS;
 }
 
+static u32 share_memory(u64 at, u64 from, u64 end)
+{
+    for (u64 size, off; from < end; from += size, at += size) {
+        Region r;
+        if (!vm_query(from, &r) || r.start > from) return KERN_INVALID_ADDRESS;
+        size = min(r.end, end) - from;
+        if (r.kind == R_FILE) {
+            memcpy((void *)at, (void *)from, size);
+            if (!(r.prot & PROT_W)) vm_protect(at, size, r.prot);
+            continue;
+        }
+        HANDLE s = vm_share(from, size, &off);
+        if (!s) return KERN_INVALID_ADDRESS;
+        if (!vm_map(at, size, r.prot, VM_FIXED | VM_OVERWRITE | VM_SHARED, s, off, off + size, r.tag)) return KERN_NO_SPACE;
+    }
+    return KERN_SUCCESS;
+}
+
 static u32 task_info(Call *c, Task *t)
 {
     u32 flavor = arg32(c, 0), cap = arg32(c, 4), words;
@@ -343,8 +361,12 @@ static u32 vm_call(Call *c, u32 id)
         if (!vm_query(src, &r) || r.start > src) return KERN_INVALID_ADDRESS;
         u32 err = vm_alloc(&a, b, mask, arg32(c, 24), PROT_R | PROT_W);
         if (err) return err;
-        memcpy((void *)a, (void *)src, b);
-        if (!(r.prot & PROT_W)) vm_protect(a, b, r.prot);
+        if (arg32(c, 36)) {
+            memcpy((void *)a, (void *)src, b);
+            if (!(r.prot & PROT_W)) vm_protect(a, b, r.prot);
+        } else if ((err = share_memory(a, page_down(src), page_up(src + b)))) {
+            return err;
+        }
         put64(c, a);
         put32(c, r.prot);
         put32(c, 7);

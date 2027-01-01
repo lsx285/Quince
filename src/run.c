@@ -21,21 +21,31 @@ void tracef(const char *fmt, ...)
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)min(n, (int)sizeof b - 1), &done, nullptr);
 }
 
+static void dump_frame(const char *label, u64 at)
+{
+    static thread_local u64 last;
+    char name[512];
+    u64 notes = symbol(at, name, sizeof name);
+    tracef("%s%016llx  %s\n", label, at, name);
+    for (u32 i = 0; notes && notes != last && i < 2; i++) {
+        const char *s = crash_note(notes, i);
+        if (s) tracef("    %.1000s\n", s);
+    }
+    last = notes;
+}
+
 void dump(const Cpu *c)
 {
     for (u32 i = 0; i < 32; i++) tracef("%s%-2u %016llx%s", i == 31 ? "sp" : "x", i, c->x[i], i % 4 == 3 ? "\n" : "  ");
-    char name[512];
-    symbol(c->pc, name, sizeof name);
-    tracef("pc  %016llx  nzcv %x  %s\n", c->pc, c->nzcv, name);
-    symbol(c->x[30], name, sizeof name);
-    tracef("lr  %016llx  %s\n", c->x[30], name);
+    tracef("nzcv %x\n", c->nzcv);
+    dump_frame("pc  ", c->pc);
+    dump_frame("lr  ", c->x[30]);
     u64 fp = c->x[29];
     for (u32 i = 0; i < 24 && fp > ARENA_LO && !(fp & 15); i++) {
         Region r;
         if (!vm_query(fp, &r) || r.start > fp) break;
         u64 back = ((u64 *)fp)[1] & 0xFFFFFFFFFF;
-        symbol(back, name, sizeof name);
-        tracef("  %016llx  %s\n", back, name);
+        dump_frame("  ", back);
         fp = *(u64 *)fp;
     }
 }

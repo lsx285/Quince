@@ -283,7 +283,8 @@ void list_main(const wchar_t *dir);
 void guest_main(const wchar_t *dir);
 void server_main(const wchar_t *dir);
 int client_main(const wchar_t *dir, bool root, char **argv);
-void symbol(u64 at, char *out, size_t cap);
+u64 symbol(u64 at, char *out, size_t cap);
+const char *crash_note(u64 notes, u32 which);
 
 struct Note {
     Note *next, *peer, *active_next;
