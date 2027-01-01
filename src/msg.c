@@ -214,6 +214,15 @@ static u32 trailer_size(u32 elements)
 
 u32 msg_bytes(const Port *p, u64 opts) { return ((p->head->size + 3) & ~3u) + trailer_size(opts >> 24 & 15); }
 
+static void unqueue(Port *p)
+{
+    p->head = p->head->next;
+    if (!p->head) p->tail = nullptr;
+    p->count--;
+    wake_one(&p->qlimit);
+    if (p->requests && p->count < p->qlimit) send_possible(p);
+}
+
 u32 msg_take(const MsgArgs *a, Port *p, u32 *aux)
 {
     Msg *m = p->head;
@@ -225,18 +234,12 @@ u32 msg_take(const MsgArgs *a, Port *p, u32 *aux)
             if (a->opts & RCV_LARGE_IDENTITY) h[3] = p->name;
         }
         if (!(a->opts & RCV_LARGE)) {
-            p->head = m->next;
-            if (!p->head) p->tail = nullptr;
-            p->count--;
+            unqueue(p);
             msg_free(m);
         }
         return RCV_TOO_LARGE;
     }
-    p->head = m->next;
-    if (!p->head) p->tail = nullptr;
-    p->count--;
-    wake_one(&p->qlimit);
-    if (p->requests && p->count < p->qlimit) send_possible(p);
+    unqueue(p);
     if (m->ndesc) copy_out(m);
     h[0] = (m->local ? m->local_type : 0) | (u32)m->remote_type << 8 | (m->ndesc ? COMPLEX : 0);
     h[1] = m->size;

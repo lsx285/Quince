@@ -240,7 +240,11 @@ static u32 port_call(Call *c, Task *t, u32 id)
     case 3240: put64(c, 0); return 0;
     case 3218:
         if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;
-        if (arg32(c, 4) == 1) e->port->qlimit = arg32(c, 12);
+        if (arg32(c, 4) == 1) {
+            e->port->qlimit = arg32(c, 12);
+            wake_all(&e->port->qlimit);
+            if (e->port->count < e->port->qlimit) send_possible(e->port);
+        }
         return 0;
     case 3228:
         if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;

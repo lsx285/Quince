@@ -23,15 +23,7 @@ void port_ref(Port *p) { p->refs++; }
 
 void port_unref(Port *p)
 {
-    if (p->refs - 1 > 1000000 || p->refs == 0x5F00 || p->refs == 0x5EFF) {
-        void *at[12];
-        u32 n = RtlCaptureStackBackTrace(1, 12, at, nullptr);
-        char s[200] = "";
-        for (u32 i = 0; i < n; i++) sprintf(s + strlen(s), " %llx", (u64)at[i] - (u64)GetModuleHandleW(nullptr));
-        tracef("PORTDROP [%u.%llu] %p refs %x kind %u call %d %llx%s\n", task->pid, self ? self->tid : 0, p, p->refs, p->kind, self ? self->number : 0, self ? self->call[0] : 0, s);
-        return;
-    }
-    if (!--p->refs) memset((u8 *)p + 8, 0xDB, sizeof *p - 8), kfree(p, sizeof *p);
+    if (!--p->refs) kfree(p, sizeof *p);
 }
 
 static u32 bucket(const Port *p) { return (u64)p >> 7 & 255; }
@@ -89,14 +81,28 @@ static Entry *new_entry(Task *t, Port *p)
     return e;
 }
 
+static void notify(Port *to, u32 id, u32 value)
+{
+    struct {
+        u32 ndr[2], value;
+    } body = {{0, 1}, value};
+    Msg *m = msg_new(36, 0);
+    m->remote = to;
+    m->remote_type = MOVE_ONCE;
+    m->id = id;
+    memcpy(m->body, &body, 12);
+    msg_post(to, m);
+}
+
 static void cancel_request(Entry *e)
 {
     if (!e->dead_name) return;
     Entry **r = &e->port->requests;
     while (*r && *r != e) r = &(*r)->request_next;
     if (*r) *r = e->request_next;
-    drop_right(e->dead_name, MOVE_ONCE);
+    Port *to = e->dead_name;
     e->dead_name = nullptr;
+    notify(to, NOTE_PORT_DELETED, name_of(e->task, e));
 }
 
 static void free_entry(Task *t, Entry *e)
@@ -137,19 +143,6 @@ u32 give_right(Task *t, Port *p, u32 right)
         p->name = name_of(t, e);
     }
     return name_of(t, e);
-}
-
-static void notify(Port *to, u32 id, u32 value)
-{
-    struct {
-        u32 ndr[2], value;
-    } body = {{0, 1}, value};
-    Msg *m = msg_new(36, 0);
-    m->remote = to;
-    m->remote_type = MOVE_ONCE;
-    m->id = id;
-    memcpy(m->body, &body, 12);
-    msg_post(to, m);
 }
 
 static void give_back(Port *p, Port *to)
@@ -464,7 +457,7 @@ i32 request_notice(Task *t, u32 name, u32 id, u32 sync, Port *to, Port **previou
 u32 give_carried(Task *t, Port *p, u8 carried)
 {
     if (!p) return 0;
-    u32 name = give_right(t, p, carried == MOVE_SEND ? RIGHT_SEND : carried == MOVE_ONCE ? RIGHT_ONCE : RIGHT_RECEIVE);
+    u32 name = p->dead ? ~0u : give_right(t, p, carried == MOVE_SEND ? RIGHT_SEND : carried == MOVE_ONCE ? RIGHT_ONCE : RIGHT_RECEIVE);
     if (carried == MOVE_RECEIVE) return name;
     if (carried == MOVE_SEND) p->srights--;
     else p->sorights--;
