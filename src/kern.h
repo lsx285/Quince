@@ -122,7 +122,7 @@ struct Thread {
     const void *chan;
     Port *self, *reply, *special[8];
     u64 tid, pthread, queue, stack;
-    u32 sigmask, sigpend, port, wintid, slot;
+    u32 sigmask, sigpend, port, wintid, slot, suspended;
     bool interrupted, active, used;
     u8 work;
     u32 work_flags, saved_mask;
@@ -171,6 +171,7 @@ typedef struct {
     Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[8];
     u32 next_pid, next_coalition, directory;
     FileLock *file_locks;
+    char boot_id[37];
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     struct Lock **locks;

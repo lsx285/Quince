@@ -5,7 +5,7 @@ Starts starts;
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
 
-enum { NUM, NUM64, STR, TIME };
+enum { NUM, NUM64, BOOT_ID, STR, TIME };
 typedef struct {
     const char *name, *text;
     u64 value;
@@ -34,12 +34,18 @@ static const Node nodes[] = {
     {"kern.willshutdown", nullptr, 0, NUM},
     {"kern.bootargs", "ignition_level=0", 0, STR},
     {"kern.bootuuid", "3E1E5D0C-27A3-4B0E-9C55-5175696E6365", 0, STR},
+    {"kern.bootsessionuuid", nullptr, 0, BOOT_ID},
+    {"kern.num_files", nullptr, 1024, NUM},
+    {"kern.maxprocperuid", nullptr, 4000, NUM},
+    {"security.mac.sandbox.sentinel", ".sb-quince00", 0, STR},
+    {"security.mac.amfi.qa_root_certs_allowed", nullptr, 0, NUM},
+    {"hw.product", "Macmini9,1", 0, STR},
     {"kern.tcsm_available", nullptr, 0, NUM},
     {"kern.tcsm_enable", nullptr, 0, NUM},
     {"kern.minimalboot", nullptr, 0, NUM},
     {"kern.serverperfmode", nullptr, 0, NUM},
     {"kern.dyld_flags", nullptr, 0, NUM},
-    {"kern.netboot", nullptr, 1, NUM},
+    {"kern.netboot", nullptr, 1, NUM, 1, 40},
     {"security.mac.lockdown_mode_state_public", nullptr, 0, NUM},
     {"kern.bootobjectspath", "", 0, STR},
     {"security.mac.amfi.allow_only_platform_code", nullptr, 0, NUM},
@@ -119,6 +125,7 @@ static Ret give_node(const Node *d, u64 old, u64 len)
         u64 us = boot_time();
         return give(old, len, &(u64[2]){us / 1000000, us % 1000000}, 16);
     }
+    if (d->kind == BOOT_ID) return give(old, len, K->boot_id, sizeof K->boot_id);
     if (d->kind == STR) return give(old, len, d->text, strlen(d->text) + 1);
     u64 v = d->value;
     if (v == ~0ull) v = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -521,7 +528,9 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 294: if (a[0] + 1 > 1) *(u64 *)a[0] = cache_base; return ok(0);
     case 327: return ok(0);
-    case 36: case 322: case 440: case 445: case 446: case 454: case 444: case 535: case 552: return ok(0);
+    case 89: return ok(FDS);
+    case 545: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[6], (u32)a[7]);
+    case 36: case 180: case 322: case 440: case 445: case 446: case 454: case 444: case 530: case 535: case 552: return ok(0);
     case 49: strncpy((char *)a[0], task->login, a[1]); return ok(0);
     case 50: strncpy(task->login, (const char *)a[0], sizeof task->login - 1); return ok(0);
     case 293:

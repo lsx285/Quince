@@ -374,6 +374,16 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
 {
     u32 a = arg32(c, 0);
     switch (id) {
+    case 3605:
+        if (t != self) return KERN_NOT_SUPPORTED;
+        t->suspended++;
+        while (t->suspended && !sleep_on(&t->suspended, FOREVER));
+        t->suspended = 0;
+        return 0;
+    case 3606:
+        if (!t->suspended) return KERN_FAILURE;
+        if (!--t->suspended) wake_all(&t->suspended);
+        return 0;
     case 3610:
         if (a >= countof(t->special)) return KERN_INVALID_ARGUMENT;
         put_port(c, a == 1 ? t->self : t->special[a]);

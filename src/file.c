@@ -709,9 +709,10 @@ static Ret control(i32 fd, u32 cmd, u64 arg)
     case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
     case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
     case 7: case 8: case 9: case 10: case 66: case 90: case 91: case 92: case 93: case 94: return file_lock(f, cmd, arg);
-    case 42: case 44: case 45: case 48: case 51: case 62: case 68: case 73: case 74: case 85: case 95: case 99: case 104: return ok(0);
+    case 42: case 44: case 45: case 48: case 51: case 62: case 64: case 68: case 73: case 74: case 85: case 95: case 99: case 104: return ok(0);
     case 50: case 102: snprintf((char *)arg, 1024, "/%s", f->path); return ok(0);
-    case 59: case 61: case 83: case 97: *(u64 *)arg = ~0ull; return ok(0);
+    case 59: return ok(0);
+    case 61: case 83: case 97: *(u64 *)arg = ((u64 *)arg)[1]; return ok(0);
     case 98: return ok(0);
     case 63: return ok(0);
     }
@@ -1073,6 +1074,13 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & AT_NOFOLLOW), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);
+    case 282:
+        if ((i32)a[3] == -1) return ok(0);
+        mode = (u32)a[3];
+        return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
+    case 283:
+        if (!(f = file_get(fd))) return fail(EBADF);
+        return (i32)a[3] == -1 ? ok(0) : set_mode(f->h, (u32)a[3]);
     case 16: case 364: return on_path(AT_FDCWD, p0, n == 16, FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[1], (u32)a[2]});
     case 468: return on_path(fd, p1, !(a[4] & AT_NOFOLLOW), FILE_READ_EA | FILE_WRITE_EA, owner_fn, (u32[]){(u32)a[2], (u32)a[3]});
     case 123:

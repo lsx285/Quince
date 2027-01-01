@@ -1,5 +1,6 @@
 #include "kern.h"
 #include "file.h"
+#include <bcrypt.h>
 
 
 Task *task;
@@ -248,6 +249,9 @@ void kernel_open(void)
         K->next_tid = 1000;
         K->host = port_new(PORT_HOST, 0);
         K->host_priv = port_new(PORT_HOST, 1);
+        u16 id[8];
+        BCryptGenRandom(nullptr, (u8 *)id, sizeof id, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        snprintf(K->boot_id, sizeof K->boot_id, "%04X%04X-%04X-4%03X-A%03X-%04X%04X%04X", id[0], id[1], id[2], id[3] & 0xFFF, id[4] & 0xFFF, id[5], id[6], id[7]);
         K->io_main = port_new(PORT_IOMAIN, 0);
         K->clock[0] = port_new(PORT_CLOCK, 0);
         K->clock[1] = port_new(PORT_CLOCK, 1);
