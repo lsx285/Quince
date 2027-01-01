@@ -779,7 +779,7 @@ static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
     while (next_entry(f)) {
         const u8 *e = f->dir + f->dir_pos;
         char real[1900], name[800];
-        from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name);
+        name[from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name - 1)] = 0;
         snprintf(real, sizeof real, "%s%s%s", f->path, *f->path ? "/" : "", name);
         Stat s;
         u8 tmp[4096];
