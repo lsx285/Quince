@@ -2567,7 +2567,7 @@ static bool system_op(u32 i)
         e8(0x0F), e8(0x31);
         rorx(true, RDX, R(RDX), 32);
         lea(true, RDX, ATX(RDX, RAX, 0, 0));
-        imm(RCX, clock_scale);
+        imm(RCX, tick_scale);
         vex(3, 2, true, 0, 0xF6, t, RCX, R(RCX));
         fin(rt, t);
         return true;

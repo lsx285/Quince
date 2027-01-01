@@ -80,7 +80,7 @@ static void call(Cpu *c)
     self->number = (i32)n, memcpy(self->call, a, sizeof self->call);
     if (n < 0) {
         if (n == -3) {
-            c->x[0] = mach_time();
+            c->x[0] = mach_ticks();
             return;
         }
         c->x[0] = guarded(c, n, a).v0;

@@ -694,11 +694,11 @@ static u32 locked_trap(u32 n, const u64 *a)
             drop_entry(task, (u32)a[0], RIGHT_SEND, -1);
             return drop_entry(task, (u32)a[0], RIGHT_RECEIVE, -1);
         }
-        if (n == 93) timer_arm(e->port, a[1]);
-        else if (n == 95) timer_arm(e->port, a[2]);
+        if (n == 93) timer_arm(e->port, ticks_ns(a[1]));
+        else if (n == 95) timer_arm(e->port, ticks_ns(a[2]));
         else {
             u64 old = timer_arm(e->port, FOREVER);
-            if (a[1]) *(u64 *)a[1] = old;
+            if (a[1]) *(u64 *)a[1] = ns_ticks(old);
         }
         return 0;
     case 33: return semaphore_signal((u32)a[0], false);
@@ -780,16 +780,16 @@ u64 mach_trap(Cpu *c, u32 n, const u64 *a)
         return err;
     }
     case 59: case 60: case 61: SwitchToThread(); return 0;
-    case 89: *(u64 *)a[0] = 1ull << 32 | 1; return 0;
+    case 89: *(u64 *)a[0] = 3ull << 32 | 125; return 0;
     case 43: {
         u64 first = (u64)_InterlockedExchangeAdd64((volatile i64 *)&K->next_activity, (i64)a[1]) + 1;
         *(u64 *)a[2] = first;
         return 0;
     }
     case 90: {
-        u64 now = mach_time();
-        if (a[0] > now) Sleep((DWORD)((a[0] - now) / 1000000));
-        while (mach_time() < a[0]) _mm_pause();
+        u64 now = mach_time(), at = ticks_ns(a[0]);
+        if (at > now) Sleep((DWORD)((at - now) / 1000000));
+        while (mach_time() < at) _mm_pause();
         return 0;
     }
     }

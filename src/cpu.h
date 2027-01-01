@@ -37,9 +37,13 @@ enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };
 u32 cpu_step(Cpu *c);
 bool simd_step(Cpu *c, u32 i);
 u64 bitmask_imm(u32 n, u32 immr, u32 imms, u32 width);
-extern u64 clock_scale;
+extern u64 tick_scale;
 u64 mach_time(void);
+u64 mach_ticks(void);
 u64 boot_time(void);
+
+static inline u64 ticks_ns(u64 t) { return t > ~0ull / 125 - 1 ? ~0ull : (t * 125 + 2) / 3 + 1; }
+static inline u64 ns_ticks(u64 ns) { return ns > ~0ull / 3 ? ~0ull : ns * 3 / 125; }
 
 static inline u64 zr(const Cpu *c, u32 r) { return r == 31 ? 0 : c->x[r]; }
 static inline void set_zr(Cpu *c, u32 r, u64 v) { if (r != 31) c->x[r] = v; }

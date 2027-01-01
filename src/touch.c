@@ -37,7 +37,7 @@ void touch_send(double x, double y, Phase phase)
     static u32 edge;
     if (phase == TOUCH_DOWN) edge = y > 0.985 ? EDGE_UP : y < 0.015 ? EDGE_DOWN : 0;
     Contact c = {
-        .type = FINGER, .time = mach_time(), .index = 0x400002, .identity = 1, .mask = edge | (phase == TOUCH_MOVE ? 4 : 3), .x = x, .y = y,
+        .type = FINGER, .time = mach_ticks(), .index = 0x400002, .identity = 1, .mask = edge | (phase == TOUCH_MOVE ? 4 : 3), .x = x, .y = y,
         .range = phase != TOUCH_UP, .touch = phase != TOUCH_UP, .target = BUILT_IN, .integrated = 1, .kind = 2, .parent = -1, .nanoseconds = true,
     };
     Touch t = {.stride = sizeof c, .count = 2, .hand = c, .finger = c};

@@ -455,7 +455,7 @@ Ret sync_call(u32 n, const u64 *a, bool *known)
 {
     Ret r;
     if (n == 515) return address_wait((u32)a[0], a[1], a[2], (u32)a[3] ? mach_time() + (u32)a[3] * 1000ull : FOREVER);
-    if (n == 544) return address_wait((u32)a[0], a[1], a[2], !a[3] ? FOREVER : a[0] & 0x2000000 ? a[3] : mach_time() + a[3]);
+    if (n == 544) return address_wait((u32)a[0], a[1], a[2], !a[3] ? FOREVER : a[0] & 0x2000000 ? ticks_ns(a[3]) : mach_time() + a[3]);
     if (n == 516) return address_wake((u32)a[0], a[1], (u32)a[2]);
     if (n < 301 || n > 312 || n == 309 || n == 310 || n == 311) {
         *known = false;

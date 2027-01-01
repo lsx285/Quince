@@ -170,7 +170,8 @@ static u64 timer_ns(const Note *n, i64 data)
     u64 v = data < 0 ? 0 : (u64)data;
     if (n->fflags & 1) return v * 1000000000;
     if (n->fflags & 2) return v * 1000;
-    if (n->fflags & (4 | 0x100)) return v;
+    if (n->fflags & 0x100) return ticks_ns(v);
+    if (n->fflags & 4) return v;
     return v * 1000000;
 }
 

@@ -87,7 +87,7 @@ static const Node nodes[] = {
     {"hw.l1dcachesize", nullptr, 65536, NUM64},
     {"hw.l1icachesize", nullptr, 131072, NUM64},
     {"hw.l2cachesize", nullptr, 4194304, NUM64},
-    {"hw.tbfrequency", nullptr, 1000000000, NUM64},
+    {"hw.tbfrequency", nullptr, 24000000, NUM64},
     {"hw.memsize", nullptr, ~0ull - 1, NUM64, 6, 24},
     {"hw.memsize_usable", nullptr, ~0ull - 1, NUM64},
     {"hw.targettype", "J274", 0, STR},
@@ -467,7 +467,7 @@ static Ret time_of_day(u64 tv, u64 zone, u64 mach)
         *(u32 *)(tv + 8) = (u32)(us % 1000000);
     }
     if (zone) memset((void *)zone, 0, 8);
-    if (mach) *(u64 *)mach = mach_time();
+    if (mach) *(u64 *)mach = mach_ticks();
     return ok(0);
 }
 

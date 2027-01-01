@@ -1,8 +1,8 @@
 #include "gen.h"
 #include "../src/jit.h"
 
-u64 clock_scale;
-u64 mach_time(void) { return 0; }
+u64 tick_scale;
+u64 mach_ticks(void) { return 0; }
 void jit_flush(u64 from, u64 to) { (void)from, (void)to; }
 bool jit_tagged(u64 pc) { return pc & 8; }
 

@@ -10,7 +10,8 @@ static wchar_t prefix[32];
 
 enum { MAGIC = 0x51434E31, CHUNK = 1 << 20 };
 
-u64 clock_scale;
+static u64 clock_scale;
+u64 tick_scale;
 
 static void clock_open(void)
 {
@@ -19,9 +20,11 @@ static void clock_open(void)
     if (!r[0] || !r[1] || !r[2]) die("the processor does not report its clock rate");
     u64 rest;
     __asm__("divq %2" : "=a"(clock_scale), "=d"(rest) : "r"((u64)r[1] * r[2]), "a"(0ull), "d"((u64)r[0] * 1000000000) : "cc");
+    tick_scale = clock_scale / 125 * 3 + clock_scale % 125 * 3 / 125;
 }
 
 u64 mach_time(void) { return __umulh(__rdtsc(), clock_scale); }
+u64 mach_ticks(void) { return __umulh(__rdtsc(), tick_scale); }
 
 static bool owner_gone(u32 tid)
 {

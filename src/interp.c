@@ -548,8 +548,8 @@ static bool system_op(Cpu *c, u32 i)
         case 0x5A21: v = c->fpsr; break;
         case 0x5E82: v = c->tpidr; break;
         case 0x5E83: v = c->tpidrro; break;
-        case 0x5F00: v = 1000000000; break;
-        case 0x5F01: case 0x5F02: case 0x5F05: case 0x5F06: case 0x67D6: v = mach_time(); break;
+        case 0x5F00: v = 24000000; break;
+        case 0x5F01: case 0x5F02: case 0x5F05: case 0x5F06: case 0x67D6: v = mach_ticks(); break;
         case 0x5807: v = 4; break;
         case 0x5801: v = 0x8444C004; break;
         default: return false;

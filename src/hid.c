@@ -39,7 +39,7 @@ static Queue *queue(u32 device)
 
 static void send(u32 device, const Event *e, u32 count)
 {
-    Head h = {.time = mach_time(), .sender = hid_entry(device), .count = count};
+    Head h = {.time = mach_ticks(), .sender = hid_entry(device), .count = count};
     u32 n = 0;
     for (u32 i = 0; i < count; i++) n += 28 + e[i].size;
     lock();
