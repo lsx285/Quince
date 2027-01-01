@@ -507,27 +507,44 @@ static Ret remove_path(i32 dir, const char *path, bool is_dir)
     return st < 0 ? fail(nt_errno(st)) : ok(0);
 }
 
+static NTSTATUS rename_to(HANDLE h, const char *to, bool replace)
+{
+    struct {
+        ULONG flags;
+        HANDLE root;
+        ULONG len;
+        wchar_t name[2048];
+    } i = {.flags = 0x42 | replace, .root = vfs_handle()};
+    i32 w = to_wide(to, (u32)strlen(to), i.name, countof(i.name));
+    if (w < 0) return STATUS_OBJECT_NAME_INVALID;
+    i.len = (ULONG)w * 2;
+    IO_STATUS_BLOCK io;
+    return NtSetInformationFile(h, &io, &i, sizeof i, INFO_RENAME_EX);
+}
+
+static NTSTATUS swap_files(HANDLE h, const char *a, HANDLE other, const char *b)
+{
+    char aside[1100];
+    snprintf(aside, sizeof aside, "%s.%llx", b, mach_time());
+    NTSTATUS st = rename_to(other, aside, false);
+    if (st < 0) return st;
+    st = rename_to(h, b, false);
+    if (st < 0) return rename_to(other, b, false), st;
+    return rename_to(other, a, false);
+}
+
 static Ret move_path(i32 d1, const char *from, i32 d2, const char *to, u32 flags)
 {
     char a[1024], b[1024];
     i32 err = path_at(d1, from, false, a);
     if (!err) err = path_at(d2, to, false, b);
     if (err) return fail(err);
-    HANDLE h = vfs_open_real(a, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err);
+    HANDLE h = vfs_open_real(a, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err), other = nullptr;
     if (!h) return fail(err);
-    struct {
-        ULONG flags;
-        HANDLE root;
-        ULONG len;
-        wchar_t name[2048];
-    } i = {.flags = flags & 4 ? 0x42 : 0x43};
-    i.root = vfs_handle();
-    i32 w = to_wide(b, (u32)strlen(b), i.name, countof(i.name));
-    if (w < 0) return NtClose(h), fail(EILSEQ);
-    i.len = (ULONG)w * 2;
-    IO_STATUS_BLOCK io;
-    NTSTATUS st = NtSetInformationFile(h, &io, &i, sizeof i, INFO_RENAME_EX);
+    if (flags & 2 && !(other = vfs_open_real(b, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &err))) return NtClose(h), fail(err);
+    NTSTATUS st = other ? swap_files(h, a, other, b) : rename_to(h, b, !(flags & 4));
     NtClose(h);
+    if (other) NtClose(other);
     vfs_forget_all();
     return st < 0 ? fail(nt_errno(st)) : ok(0);
 }
