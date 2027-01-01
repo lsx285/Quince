@@ -1,28 +1,5 @@
-#include "kern.h"
+#include "mig.h"
 #include "errno.h"
-
-typedef struct {
-    Msg *m;
-    const u8 *in;
-    u8 *out;
-    Port *port[32];
-    u8 carried[32];
-    u32 nports;
-    u32 data_size;
-    void *data;
-} Call;
-
-static u32 arg32(const Call *c, u32 off) { return rd32(c->in + off); }
-static u64 arg64(const Call *c, u32 off) { return rd64(c->in + off); }
-static void put32(Call *c, u32 v) { memcpy(c->out, &v, 4), c->out += 4; }
-static void put64(Call *c, u64 v) { memcpy(c->out, &v, 8), c->out += 8; }
-static void put(Call *c, const void *p, u32 n) { memcpy(c->out, p, n), c->out += (n + 3) & ~3u; }
-static void put_port(Call *c, Port *p)
-{
-    if (p) port_ref(p), p->srights++;
-    c->port[c->nports] = p;
-    c->carried[c->nports++] = MOVE_SEND;
-}
 
 enum { MEM_CREATE = 0x20000 };
 
@@ -431,6 +408,7 @@ static u32 host_call(Call *c, Port *host, u32 id)
     switch (id) {
     case 200: return host_info(c);
     case 202: put32(c, PAGE); return 0;
+    case 205: put_port(c, K->io_main); return 0;
     case 206: put_port(c, K->clock[a == 1]); return 0;
     case 412:
         a = arg32(c, 4);
@@ -510,7 +488,7 @@ Msg *mig_call(Port *p, Msg *req)
         skip += 4;
         for (u32 i = 0; i < req->ndesc; i++) skip += req->desc[i].type == 0 ? 12 : 16;
     }
-    Call c = {.m = req, .in = req->body + skip, .out = out};
+    Call c = {.m = req, .in = req->body + skip, .end = req->body + req->size - 24, .out = out};
     u32 id = req->id, err = MIG_BAD_ID;
     if (p->dead) err = KERN_TERMINATED;
     else if (p->kind == PORT_TASK && id / 100 == 32) err = port_call(&c, (Task *)p->object, id);
@@ -524,6 +502,7 @@ Msg *mig_call(Port *p, Msg *req)
     }
     else if (p->kind == PORT_THREAD) err = thread_call(&c, (Thread *)p->object, id);
     else if (p->kind == PORT_HOST) err = host_call(&c, p, id);
+    else if (p->kind >= PORT_IOMAIN) err = iokit_call(&c, p, id);
     else if (p->kind == PORT_CLOCK && id == 1000) {
         FILETIME ft;
         GetSystemTimePreciseAsFileTime(&ft);
@@ -533,7 +512,7 @@ Msg *mig_call(Port *p, Msg *req)
         err = 0;
     }
     if (err == (u32)MIG_BAD_ID || trace) tracef("[%u] kernel message %u on kind %u -> %d\n", task->pid, id, p->kind, (i32)err);
-    u32 n = (u32)(c.out - out), nd = c.data ? 1 : c.nports;
+    u32 n = (u32)(c.out - out), nd = c.data || c.ool ? 1 : c.nports;
     if (err) n = 0, nd = 0;
     Msg *m;
     if (!nd) {
@@ -543,11 +522,12 @@ Msg *mig_call(Port *p, Msg *req)
         memcpy(m->body + 12, out, n);
         return m;
     }
-    if (c.data) {
-        m = msg_new(24 + 4 + 16 + 8 + 4, 1);
-        m->desc[0] = (Desc){.type = 2, .carried = MOVE_SEND, .data = c.data, .size = c.data_size};
+    if (c.data || c.ool) {
+        m = msg_new(24 + 4 + 16 + 8 + n + 4, 1);
+        m->desc[0] = (Desc){.type = c.ool ? DESC_OOL : DESC_OOL_PORTS, .carried = c.ool ? 0 : MOVE_SEND, .data = c.data, .size = c.data_size};
         memcpy(m->body + 20, ndr, 8);
-        memcpy(m->body + 28, &c.data_size, 4);
+        memcpy(m->body + 28, out, n);
+        memcpy(m->body + 28 + n, &c.data_size, 4);
         return m;
     }
     m = msg_new(24 + 4 + 12 * nd + (n ? 8 + n : 0), nd);

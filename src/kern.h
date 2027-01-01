@@ -12,7 +12,7 @@ enum {
     DESC_PORT = 0, DESC_OOL, DESC_OOL_PORTS, DESC_OOL_VOLATILE, DESC_GUARDED,
     NOTE_SEND_POSSIBLE = 66, NOTE_DESTROYED = 69, NOTE_NO_SENDERS, NOTE_SEND_ONCE, NOTE_DEAD_NAME,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -168,7 +168,7 @@ typedef struct {
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
     bool stopping;
-    Port *host, *host_priv, *clock[2], *session, *host_special[40];
+    Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[8];
     u32 next_pid, next_coalition, directory;
     FileLock *file_locks;
     u64 next_activity, next_tid, slots[THREADS / 64];
@@ -206,6 +206,7 @@ HANDLE server(void);
 void remote_run(void);
 void remote_end(Task *t);
 void memory_free(Port *p);
+void iterator_free(Port *p);
 i32 sleep_on(const void *chan, u64 deadline);
 bool wake_all(const void *chan);
 u32 sleepers(const void *chan);

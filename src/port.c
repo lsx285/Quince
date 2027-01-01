@@ -169,7 +169,7 @@ void drop_right(Port *p, u8 carried)
     if (carried == MOVE_SEND) {
         p->srights--;
         check_senders(p);
-        if (!p->srights && !p->dead && p->object && (p->kind == PORT_MEMORY || p->kind == PORT_IDENTITY || p->kind == PORT_FILE)) port_destroy(p);
+        if (!p->srights && !p->dead && p->object && (p->kind == PORT_MEMORY || p->kind == PORT_IDENTITY || p->kind == PORT_FILE || p->kind >= PORT_IOITER)) port_destroy(p);
     } else if (carried == MOVE_ONCE) {
         p->sorights--;
         if (!p->dead && p->kind == PORT_MSG) {
@@ -278,6 +278,7 @@ void port_destroy(Port *p)
     wake_all(&p->qlimit);
     if (p->kind == PORT_FILE && p->object) file_drop((File *)p->object), p->object = 0;
     if (p->kind == PORT_MEMORY && p->object) memory_free(p);
+    if (p->kind == PORT_IOITER && p->object) iterator_free(p), p->object = 0;
     if (p->kind == PORT_TIMER && p->object) timer_free((Timer *)p->object), p->object = 0;
     if (p->no_senders) {
         Port *to = p->no_senders;

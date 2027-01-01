@@ -248,6 +248,7 @@ void kernel_open(void)
         K->next_tid = 1000;
         K->host = port_new(PORT_HOST, 0);
         K->host_priv = port_new(PORT_HOST, 1);
+        K->io_main = port_new(PORT_IOMAIN, 0);
         K->clock[0] = port_new(PORT_CLOCK, 0);
         K->clock[1] = port_new(PORT_CLOCK, 1);
         K->kernel = task_new(nullptr);

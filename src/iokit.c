@@ -1,0 +1,378 @@
+#include "mig.h"
+
+enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7 };
+enum : u32 { DICTIONARY = 1, ARRAY, SET, NUMBER, SYMBOL = 8, CHARS, DATA, FLAG, END = 0x80000000 };
+enum { RECURSIVE = 1, PARENTS = 2 };
+enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, NODES };
+
+typedef struct {
+    const char *name;
+    u32 type, size;
+    const char *text;
+    u64 number;
+} Property;
+
+#define STR(name, s) {name, CHARS, sizeof s - 1, s}
+#define BYTES(name, s) {name, DATA, sizeof s, s}
+
+static const struct {
+    const char *name, *classes;
+    u32 parent;
+    bool tree;
+    Property property[8];
+} NODE[NODES] = {
+    [ROOT] = {"Root", "IORegistryEntry:OSObject", ROOT, true},
+    [PLATFORM] = {"J274AP", "IOPlatformExpertDevice:IOService:IORegistryEntry:OSObject", ROOT, true, {
+        STR("IOPlatformUUID", "3E1E5D0C-27A3-4B0E-9C55-5175696E6365"),
+        STR("IOPlatformSerialNumber", "QUINCE000001"),
+        BYTES("model", "Macmini9,1"),
+        BYTES("compatible", "J274AP\0Macmini9,1\0AppleARM"),
+        BYTES("manufacturer", "Apple Inc."),
+        BYTES("target-type", "J274"),
+    }},
+    [POWER] = {"IOPMrootDomain", "IOPMrootDomain:IOService:IORegistryEntry:OSObject", PLATFORM, false, {
+        {"System Capabilities", NUMBER, 64, .number = 15},
+        {"IOSleepSupported", FLAG, 1},
+    }},
+    [RESOURCES] = {"IOResources", "IOResources:IOService:IORegistryEntry:OSObject", PLATFORM},
+    [CHOSEN] = {"chosen", "IOService:IORegistryEntry:OSObject", PLATFORM, true},
+    [OPTIONS] = {"options", "IODTNVRAM:IOService:IORegistryEntry:OSObject", PLATFORM, true},
+};
+
+typedef struct {
+    u32 n, at;
+    u8 node[NODES];
+} Iterator;
+
+static Port *node_port(u32 i)
+{
+    if (!K->io_node[i]) K->io_node[i] = port_new(PORT_IOENTRY, i);
+    return K->io_node[i];
+}
+
+static bool conforms(const char *classes, const char *name)
+{
+    for (size_t n = strlen(name); classes; classes = strchr(classes, ':')) {
+        classes += *classes == ':';
+        if (!strncmp(classes, name, n) && (!classes[n] || classes[n] == ':')) return true;
+    }
+    return false;
+}
+
+static const char *text(const Call *c, u32 *off)
+{
+    const u8 *p = c->in + *off;
+    if (c->end - p < 8) return nullptr;
+    u32 n = rd32(p + 4);
+    if (!n || n > (u64)(c->end - p - 8) || p[7 + n]) return nullptr;
+    *off += 8 + ((n + 3) & ~3u);
+    return (const char *)p + 8;
+}
+
+static void put_text(Call *c, const char *s, size_t n)
+{
+    char buf[512] = {};
+    memcpy(buf, s, n);
+    put32(c, 0);
+    put32(c, (u32)n + 1);
+    put(c, buf, (u32)n + 1);
+}
+
+static const u8 *skip(const u8 *p, const u8 *end)
+{
+    if (!p || end - p < 4) return nullptr;
+    u32 key = rd32(p), type = key >> 24 & 0x7F, n = key & 0xFFFFFF;
+    p += 4;
+    if (type == DICTIONARY || type == ARRAY || type == SET) {
+        for (u32 i = type == DICTIONARY ? n * 2 : n; i && p; i--) p = skip(p, end);
+        return p;
+    }
+    u64 size = type == NUMBER ? 8 : type == SYMBOL || type == CHARS || type == DATA ? (n + 3ull) & ~3ull : 0;
+    return size > (u64)(end - p) ? nullptr : p + size;
+}
+
+static bool same(const u8 *value, const char *s)
+{
+    u32 key = rd32(value), type = key >> 24 & 0x7F, n = key & 0xFFFFFF;
+    size_t len = strlen(s);
+    return (type == CHARS || type == SYMBOL) && strnlen((const char *)value + 4, n) == len && !memcmp(value + 4, s, len);
+}
+
+static bool matches(u32 node, const u8 *p, const u8 *end)
+{
+    u32 count = rd32(p + 4) & 0xFFFFFF;
+    p += 8;
+    for (u32 i = 0; i < count; i++) {
+        const u8 *value = skip(p, end), *next = skip(value, end);
+        if (!next) return false;
+        char class[128] = {};
+        if (same(p, "IOProviderClass")) {
+            memcpy(class, value + 4, min(rd32(value) & 0xFFFFFF, sizeof class - 1));
+            if (!conforms(NODE[node].classes, class)) return false;
+        } else if (same(p, "IONameMatch")) {
+            if (!same(value, NODE[node].name)) return false;
+        } else if (same(p, "IORegistryEntryID")) {
+            if (rd64(value + 4) != 0x100000100 + node) return false;
+        } else {
+            if (trace) tracef("[%u] IOKit match key %.40s\n", task->pid, (const char *)p + 4);
+            return false;
+        }
+        p = next;
+    }
+    return count;
+}
+
+static Iterator find(const Call *c, u32 off)
+{
+    Iterator it = {};
+    const u8 *p = c->in + off + 4;
+    if (c->end - p < 8) return it;
+    u32 n = rd32(p - 4);
+    if (n < 8 || n > (u64)(c->end - p) || rd32(p) != 0xD3 || (rd32(p + 4) >> 24 & 0x7F) != DICTIONARY) return it;
+    for (u32 i = PLATFORM; i < NODES; i++)
+        if (matches(i, p, p + n)) it.node[it.n++] = (u8)i;
+    return it;
+}
+
+static void put_iterator(Call *c, const Iterator *it)
+{
+    Iterator *o = kalloc(sizeof *o);
+    *o = *it;
+    put_port(c, port_new(PORT_IOITER, (u64)o));
+}
+
+static bool below(u32 node, u32 top)
+{
+    while (node != top && node) node = NODE[node].parent;
+    return node == top;
+}
+
+static Iterator children(u32 top, bool tree, u32 options)
+{
+    Iterator it = {};
+    if (options & PARENTS) {
+        for (u32 i = top; i; i = NODE[i].parent) {
+            it.node[it.n++] = (u8)NODE[i].parent;
+            if (!(options & RECURSIVE)) break;
+        }
+        return it;
+    }
+    for (u32 i = 1; i < NODES; i++)
+        if (i != top && (NODE[i].tree || !tree) && (options & RECURSIVE ? below(i, top) : NODE[i].parent == top)) it.node[it.n++] = (u8)i;
+    return it;
+}
+
+static u8 *add(u8 *p, u32 type, const void *data, u32 n, u32 end)
+{
+    u32 key = type << 24 | n | end;
+    memcpy(p, &key, 4);
+    memset(p + 4 + (n & ~3u), 0, 4);
+    memcpy(p + 4, data, n);
+    return p + 4 + ((n + 3) & ~3u);
+}
+
+static u8 *add_value(u8 *p, const Property *v, u32 end)
+{
+    if (v->type == CHARS || v->type == DATA) return add(p, v->type, v->text, v->size, end);
+    u32 key = v->type << 24 | v->size | end;
+    memcpy(p, &key, 4);
+    if (v->type == FLAG) return p + 4;
+    memcpy(p + 4, &v->number, 8);
+    return p + 12;
+}
+
+static const Property *property(u32 node, const char *name)
+{
+    for (u32 i = 0; i < countof(NODE[node].property) && NODE[node].property[i].name; i++)
+        if (!strcmp(NODE[node].property[i].name, name)) return &NODE[node].property[i];
+    return nullptr;
+}
+
+static u32 reply(Call *c, const u8 *from, const u8 *to, u64 buf, u64 room, bool sized)
+{
+    u64 n = (u64)(to - from);
+    bool fits = sized && buf && n <= room;
+    if (fits) {
+        memcpy((void *)buf, from, n);
+    } else {
+        c->data = kalloc(n);
+        c->data_size = (u32)n;
+        memcpy(c->data, from, n);
+    }
+    c->ool = true;
+    if (sized) put64(c, fits ? n : 0);
+    return 0;
+}
+
+static u32 from_path(Call *c, const char *path)
+{
+    const char *rest = path ? strchr(path, ':') : nullptr;
+    if (!rest) return BAD_ARGUMENT;
+    if (!strcmp(path, "IOPower:/IOPowerConnection/IOPMrootDomain")) {
+        put_port(c, node_port(POWER));
+        return 0;
+    }
+    bool tree = !strncmp(path, "IODeviceTree:", 13);
+    u32 at = tree ? PLATFORM : ROOT;
+    for (rest++; *rest == '/' && rest[1];) {
+        size_t n = strcspn(++rest, "/");
+        Iterator it = children(at, tree, 0);
+        u32 i = 0;
+        while (i < it.n && (strlen(NODE[it.node[i]].name) != n || strncmp(NODE[it.node[i]].name, rest, n))) i++;
+        if (i == it.n) {
+            put_port(c, nullptr);
+            return 0;
+        }
+        at = it.node[i];
+        rest += n;
+    }
+    put_port(c, node_port(at));
+    return 0;
+}
+
+static u32 main_call(Call *c, u32 id)
+{
+    u32 off = 0;
+    Iterator it;
+    switch (id) {
+    case 2806:
+        if (!text(c, &off)) return BAD_ARGUMENT;
+        it = children(ROOT, false, arg32(c, off));
+        put_iterator(c, &it);
+        return 0;
+    case 2809: return from_path(c, text(c, &off));
+    case 2827: put_port(c, node_port(ROOT)); return 0;
+    case 2861: put_text(c, "__kernel__", 10); return 0;
+    case 2877: put64(c, 20190926); return 0;
+    case 2880:
+        it = find(c, 0);
+        if (!it.n) return NOT_FOUND;
+        put_port(c, node_port(it.node[0]));
+        return 0;
+    case 2881: case 2884: {
+        const char *type = id == 2884 ? text(c, &off) : "";
+        if (!type) return BAD_ARGUMENT;
+        it = find(c, off);
+        if (!strcmp(type, "IOServiceTerminate")) it.n = 0;
+        put_iterator(c, &it);
+        return 0;
+    }
+    }
+    return MIG_BAD_ID;
+}
+
+static u32 entry_call(Call *c, u32 node, u32 id)
+{
+    u8 buf[2048] = {0xD3}, *p = buf + 4;
+    u32 off = 0;
+    const char *classes = NODE[node].classes, *plane, *name;
+    Iterator it;
+    switch (id) {
+    case 2800: put_text(c, classes, strcspn(classes, ":")); return 0;
+    case 2801:
+        if (!(name = text(c, &off))) return BAD_ARGUMENT;
+        put32(c, conforms(classes, name));
+        return 0;
+    case 2810: case 2843: put_text(c, NODE[node].name, strlen(NODE[node].name)); return 0;
+    case 2812: {
+        if (!(name = text(c, &off))) return BAD_ARGUMENT;
+        const Property *v = property(node, name);
+        if (!v) return NOT_FOUND;
+        const void *from = v->type == NUMBER ? (const void *)&v->number : v->text;
+        u32 n = v->type == NUMBER ? v->size / 8 : v->type == CHARS ? v->size + 1 : v->size;
+        if (v->type == FLAG) return BAD_ARGUMENT;
+        if (n > arg32(c, off)) return (u32)0xE00002DB;
+        put32(c, n);
+        put(c, from, n);
+        return 0;
+    }
+    case 2813: case 2814: case 2833:
+        if (!(plane = text(c, &off))) return BAD_ARGUMENT;
+        it = children(node, !strcmp(plane, "IODeviceTree"), id == 2833 ? arg32(c, off) : id == 2814 ? PARENTS : 0);
+        put_iterator(c, &it);
+        return 0;
+    case 2826: {
+        if (!(plane = text(c, &off))) return BAD_ARGUMENT;
+        char path[256], tail[256] = "";
+        for (u32 i = node; i != ROOT && !(NODE[node].tree && i == PLATFORM && !strcmp(plane, "IODeviceTree")); i = NODE[i].parent) {
+            snprintf(path, sizeof path, "/%s%s", NODE[i].name, tail);
+            memcpy(tail, path, sizeof tail);
+        }
+        int n = snprintf(path, sizeof path, "%s:%s", plane, *tail ? tail : "/");
+        put_text(c, path, (size_t)n);
+        return 0;
+    }
+    case 2829:
+        if (!(plane = text(c, &off))) return BAD_ARGUMENT;
+        put32(c, strcmp(plane, "IODeviceTree") ? !strcmp(plane, "IOService") : NODE[node].tree);
+        return 0;
+    case 2831: put32(c, 0); return 0;
+    case 2832: return 0;
+    case 2869:
+        it = (Iterator){};
+        put_iterator(c, &it);
+        return 0;
+    case 2854: return NOT_FOUND;
+    case 2856: put64(c, 0x1E), put32(c, 0), put64(c, 0); return 0;
+    case 2862:
+        put_port(c, port_new(PORT_IOCONNECT, node));
+        put32(c, 0);
+        return 0;
+    case 2871: put64(c, 0x100000100 + node); return 0;
+    case 2878: case 2888: {
+        u32 n = 0;
+        while (n < countof(NODE[node].property) && NODE[node].property[n].name) n++;
+        u32 key = DICTIONARY << 24 | n | END;
+        memcpy(p, &key, 4);
+        p += 4;
+        for (u32 i = 0; i < n; i++) {
+            const Property *v = &NODE[node].property[i];
+            p = add(p, SYMBOL, v->name, (u32)strlen(v->name) + 1, 0);
+            p = add_value(p, v, i == n - 1 ? END : 0);
+        }
+        return id == 2888 ? reply(c, buf, p, arg64(c, 0), arg64(c, 8), true) : reply(c, buf, p, 0, 0, false);
+    }
+    case 2879: case 2889: {
+        if (!(plane = text(c, &off)) || !(name = text(c, &off))) return BAD_ARGUMENT;
+        u32 options = arg32(c, off);
+        const Property *v = property(node, name);
+        if (!v && options & RECURSIVE) {
+            it = children(node, !strcmp(plane, "IODeviceTree"), options);
+            for (u32 i = 0; i < it.n && !v; i++) v = property(it.node[i], name);
+        }
+        if (!v) {
+            if (trace) tracef("[%u] IOKit %s has no %s\n", task->pid, NODE[node].name, name);
+            return NOT_FOUND;
+        }
+        p = add_value(p, v, END);
+        return id == 2889 ? reply(c, buf, p, arg64(c, off + 4), arg64(c, off + 12), true) : reply(c, buf, p, 0, 0, false);
+    }
+    }
+    return MIG_BAD_ID;
+}
+
+static u32 iterator_call(Call *c, Iterator *it, u32 id)
+{
+    switch (id) {
+    case 2800: put_text(c, "IOUserIterator", 14); return 0;
+    case 2802:
+        if (it->at == it->n) return NO_DEVICE;
+        put_port(c, node_port(it->node[it->at++]));
+        return 0;
+    case 2803: it->at = 0; return 0;
+    case 2834: put32(c, 1); return 0;
+    }
+    return MIG_BAD_ID;
+}
+
+void iterator_free(Port *p) { kfree((void *)p->object, sizeof(Iterator)); }
+
+u32 iokit_call(Call *c, Port *p, u32 id)
+{
+    if (p->kind == PORT_IOMAIN) return main_call(c, id);
+    if (p->kind == PORT_IOENTRY) return entry_call(c, (u32)p->object, id);
+    if (p->kind == PORT_IOITER) return iterator_call(c, (Iterator *)p->object, id);
+    if (id == 2816) return 0;
+    if (id == 2865) tracef("[%u] IOKit %s method %u\n", task->pid, NODE[p->object].name, arg32(c, 0));
+    return id == 2865 ? UNSUPPORTED : MIG_BAD_ID;
+}
