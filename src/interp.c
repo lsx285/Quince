@@ -1,4 +1,4 @@
-#include "cpu.h"
+#include "jit.h"
 
 u64 bitmask_imm(u32 n, u32 immr, u32 imms, u32 width)
 {
@@ -570,6 +570,10 @@ static bool system_op(Cpu *c, u32 i)
     }
     if ((i & 0xFFFFFFE0) == 0xD50B7420) {
         memset((void *)(zr(c, rt) & ~63ull), 0, 64);
+        return true;
+    }
+    if ((i & 0xFFFFFFE0) == 0xD50B7520) {
+        jit_flush(zr(c, rt) & ~63ull, (zr(c, rt) & ~63ull) + 64);
         return true;
     }
     return (i & 0xFFF80000) == 0xD5080000;

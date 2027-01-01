@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "jit.h"
 #include <psapi.h>
 
 void *kalloc(u64 size);
@@ -9,7 +10,7 @@ void kernel_unlock(void);
 
 static Region *regions;
 static u32 count, cap;
-static const u64 zones[][2] = {{ARENA_LO, ARENA_HI}, {ARENA_HI, 0x5F0000000000}, {0x600000000000, GUEST_HI}};
+static const u64 zones[][2] = {{ARENA_LO, ARENA_HI}, {ARENA_HI, 0x5D0000000000}, {0x600000000000, GUEST_HI}};
 static SRWLOCK lock = SRWLOCK_INIT;
 
 static DWORD win_prot(u32 prot, u32 kind)
@@ -153,6 +154,7 @@ static void drop_section(HANDLE s)
 
 static void unmap_locked(u64 a, u64 e)
 {
+    jit_flush(a, e);
     for (;;) {
         u32 i = find(a);
         if (i == count || regions[i].start >= e) return;
@@ -296,6 +298,7 @@ i32 vm_protect(u64 at, u64 size, u32 prot)
         Region r = regions[i];
         u64 to = min(e, r.end);
         if (r.prot != prot) {
+            if (r.prot & PROT_X) jit_flush(a, to);
             protect_range(&r, a, to, prot);
             if (r.kind >= R_FILE) {
                 if (a == r.start && to == r.end) regions[i].prot = (u8)prot;

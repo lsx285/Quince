@@ -18,6 +18,7 @@ static Block *B;
 static u64 pc;
 static u32 zero_d, zero_s, ntails, used;
 static u64 used_at;
+static bool crossed;
 static Tail tails[EXITS];
 static bool open;
 static u8 labels[UNIT];
@@ -31,7 +32,19 @@ static i64 offset19(u32 i) { return sext((u64)(i >> 5 & 0x7FFFF) << 2, 21); }
 static i64 offset14(u32 i) { return sext((u64)(i >> 5 & 0x3FFF) << 2, 16); }
 static i64 offset26(u32 i) { return sext((u64)(i & 0x3FFFFFF) << 2, 28); }
 
-static u32 flags_used(u64 at, u32 depth)
+static u32 callee_flags(u64 at)
+{
+    for (u32 n = 0; n < 8 && at >= B->lo && at < B->hi; n++, at += 4) {
+        u32 i = code_at(at);
+        if ((i & 0xFF000010) == 0x54000000) return cond_bits[i >> 1 & 7];
+        if ((i & 0x1FE00000) == 0x1A800000 || (i & 0x1FE00000) == 0x1A400000 || (i & 0xFF200400) == 0x1E200400) return cond_bits[i >> 13 & 7];
+        if ((i & 0x1FE0FC00) == 0x1A000000) return FC;
+        if ((i & 0x3F800000) == 0x31000000 || (i & 0x3F000000) == 0x2B000000 || (i & 0x7F800000) == 0x72000000 || (i & 0x7F000000) == 0x6A000000 || (i >> 26 & 7) == 5) return 0;
+    }
+    return 0;
+}
+
+static u32 flags_used(u64 at, u32 depth, bool direct)
 {
     u32 need = 0;
     for (u32 n = 0; n < 24; n++, at += 4) {
@@ -39,7 +52,7 @@ static u32 flags_used(u64 at, u32 depth)
         u32 i = code_at(at), cond = cond_bits[i >> 13 & 7];
         if ((i & 0xFF000010) == 0x54000000) {
             need |= cond_bits[i >> 1 & 7];
-            return !depth ? 15 : need | flags_used(at + offset19(i), depth - 1) | flags_used(at + 4, depth - 1);
+            return !depth ? 15 : need | flags_used(at + offset19(i), depth - 1, false) | flags_used(at + 4, depth - 1, false);
         }
         if ((i & 0xFC000000) == 0x14000000) {
             if (!depth--) return 15;
@@ -48,9 +61,11 @@ static u32 flags_used(u64 at, u32 depth)
         }
         if ((i & 0x7C000000) == 0x34000000) {
             i64 off = i >> 25 & 1 ? offset14(i) : offset19(i);
-            return !depth ? 15 : need | flags_used(at + off, depth - 1) | flags_used(at + 4, depth - 1);
+            return !depth ? 15 : need | flags_used(at + off, depth - 1, false) | flags_used(at + 4, depth - 1, false);
         }
-        if ((i & 0xFC000000) == 0x94000000 || (i & 0xFE000000) == 0xD6000000 || (i & 0xFF000000) == 0xD4000000) return need;
+        if ((i & 0xFC000000) == 0x94000000) return direct ? need | callee_flags(at + offset26(i)) : need;
+        if ((i & 0xFFFFF3E0) == 0xD65F03C0 || (i & 0xFFFFF800) == 0xD65F0800) return direct ? 15 : need;
+        if ((i & 0xFE000000) == 0xD6000000 || (i & 0xFF000000) == 0xD4000000) return need;
         if ((i & 0x1FE00000) == 0x1A800000 || (i & 0xFF200C00) == 0x1E200C00) need |= cond;
         if ((i & 0x1FE00000) == 0x1A400000 || (i & 0xFF200C00) == 0x1E200400) return need | cond;
         if ((i & 0x1FE0FC00) == 0x1A000000) {
@@ -65,7 +80,8 @@ static u32 flags_used(u64 at, u32 depth)
 
 static u32 need(void)
 {
-    if (used_at != pc) used = flags_used(pc + 4, 3), used_at = pc;
+    if (used_at != pc) used = flags_used(pc + 4, 3, true), used_at = pc;
+    crossed = false;
     return used;
 }
 
@@ -176,7 +192,7 @@ static void tail(u8 *from, u64 to, u32 kind)
 
 static void sync_flags(u64 to, bool keep)
 {
-    if (fl != F_SAVED && flags_used(to, 2)) save_flags(keep);
+    if (fl != F_SAVED && flags_used(to, 2, !crossed)) save_flags(keep);
 }
 
 static void call_thunk(u32 k)
@@ -950,9 +966,9 @@ static bool pair(u32 i)
         store_int(lg, rt, lo);
         store_int(lg, t2, hi);
     } else if (rt != 31 && dst(rt) == b) {
-        ins(0, lg == 3 || op == 1, op == 1 ? 0x63 : 0x8B, RAX, lo);
+        ins(0, lg == 3 || op == 1, op == 1 ? 0x63 : 0x8B, RDX, lo);
         load_int(lg, op == 1 ? 2 : 1, t2, hi);
-        fin(rt, RAX);
+        fin(rt, RDX);
     } else {
         load_int(lg, op == 1 ? 2 : 1, rt, lo);
         load_int(lg, op == 1 ? 2 : 1, t2, hi);
@@ -1646,7 +1662,7 @@ static bool branch(u32 i)
         return true;
     }
     if ((i & 0xFC000000) == 0x94000000) {
-        fl = F_SAVED;
+        save_flags(false);
         push_return(RAX);
         pad(1);
         e8(0xE8), e32(0);
@@ -1662,7 +1678,8 @@ static bool branch(u32 i)
             jump(to);
             return true;
         }
-        if (fl != F_SAVED && flags_used(to, 2)) save_flags(true);
+        if (fl != F_SAVED && flags_used(to, 2, false)) save_flags(true);
+        crossed = true;
         u32 cc = cc_for(cond, &extra);
         if (extra == AND_ORDERED) {
             u8 *skip = short_jcc(CC_P);
@@ -1678,6 +1695,7 @@ static bool branch(u32 i)
         bool w = i >> 31, bit = i >> 25 & 1, set = i >> 24 & 1;
         u64 to = pc + (u64)(bit ? offset14(i) : offset19(i));
         u32 cc = set ? CC_NE : CC_E;
+        crossed = true;
         if (!bit) {
             M m = gm(rt, RAX);
             if (m.base < 0) test(w, (u32)m.index, m);
@@ -1696,7 +1714,7 @@ static bool branch(u32 i)
         u32 op = i >> 21 & 15;
         if ((op & 7) > 2) return false;
         if (op == 2 && i >> 11 & 1) rn = 30;
-        fl = F_SAVED;
+        save_flags(false);
         if ((op & 7) == 1) {
             mov(true, RAX, gm(rn, RAX));
             table_load();
@@ -1777,7 +1795,7 @@ static void emit_tails(void)
                 patch32(t->from, at_label[n]);
                 continue;
             }
-            B->links[B->nlinks++] = (Link){t->from, p, t->pc};
+            B->links[B->nlinks++] = (Jump){t->from, p, t->pc};
         }
         patch32(t->from, p);
         if (t->kind == X_BACK) {
@@ -1803,7 +1821,7 @@ static void emit_tails(void)
 
 void jit_translate(Block *b, u8 *at)
 {
-    static Link links[EXITS];
+    static Jump links[EXITS];
     B = b;
     b->links = links;
     b->nlinks = 0;
@@ -1823,7 +1841,7 @@ void jit_translate(Block *b, u8 *at)
             entry(pc);
             if (labels[k] & 2) poll();
         }
-        if (fl && !flags_used(pc, 3)) fl = F_SAVED;
+        if (fl && !flags_used(pc, 3, !crossed)) fl = F_SAVED;
         u8 *from = p;
         u32 i = code_at(pc), live = fl, t0 = ntails, d0 = zero_d, s0 = zero_s;
         hit = false;
@@ -1946,3 +1964,5 @@ void jit_constants(Cpu *c)
     };
     memcpy(c->k, k, sizeof k);
 }
+
+void jit_patch(u8 *from, const u8 *to) { patch32(from, to); }

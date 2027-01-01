@@ -1,4 +1,5 @@
 #include "file.h"
+#include "jit.h"
 #include <stdarg.h>
 
 bool trace;
@@ -80,31 +81,33 @@ static void call(Cpu *c)
 
 static thread_local Cpu *current;
 
+void cpu_event(Cpu *c)
+{
+    if (c->stop == STOP_SVC) {
+        call(c);
+        files_release();
+    } else if (c->stop) {
+        tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
+        lock();
+        signal_task(task, c->stop == STOP_BRK ? 5 : 4, self);
+        unlock();
+    }
+    c->stop = c->irq = 0;
+    if (signal_due(self)) signal_deliver(c);
+    c->interrupted = false;
+}
+
 void run(Cpu *c)
 {
     current = c;
     self->cpu = (u64)c;
-    for (;;) {
-        c->stop = 0;
-        while (!c->irq && !cpu_step(c));
-        if (c->stop == STOP_SVC) {
-            call(c);
-            files_release();
-        } else if (c->stop) {
-            tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
-            lock();
-            signal_task(task, c->stop == STOP_BRK ? 5 : 4, self);
-            unlock();
-        }
-        c->irq = 0;
-        if (signal_due(self)) signal_deliver(c);
-        c->interrupted = false;
-    }
+    jit_run(c);
 }
 
 static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
 {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (jit_fault(e, current)) return EXCEPTION_CONTINUE_EXECUTION;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     tracef("fault %lx at %llx, host %llx\n", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
     if (current) dump(current);

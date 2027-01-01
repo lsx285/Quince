@@ -12,13 +12,13 @@ enum { T_MISS, T_STEP, T_SVC, T_POLL, T_LINK, T_RET, T_ENTER, T_RETRY, THUNKS };
 typedef struct {
     u8 *from, *stub;
     u64 target;
-} Link;
+} Jump;
 
 typedef struct {
     u64 pc, lo, hi;
     u32 n, nlinks;
     u8 *end;
-    Link *links;
+    Jump *links;
     u32 marks[UNIT];
     u8 *entries[UNIT];
 } Block;
@@ -34,4 +34,5 @@ u8 *jit_find(u64 pc);
 [[noreturn]] void jit_run(Cpu *c);
 bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c);
 void jit_flush(u64 from, u64 to);
+void jit_patch(u8 *from, const u8 *to);
 void cpu_event(Cpu *c);
