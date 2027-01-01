@@ -1,0 +1,65 @@
+# Measurements
+
+Every JIT optimisation is kept only if it wins here. Machine: Core Ultra 5 250KF Plus, Lion Cove (CPU 0) and Skymont (CPU 2), Windows 11.
+Run with `bench\run.cmd <name>`.
+
+## Guest returns (`returns.c`)
+
+Recursive function, 12 code layouts, 25 interleaved rounds, best per layout, TSC ticks per call. Repeated twice with the same outcome.
+
+| Core | Call sites | Table jump | call/ret | call/ret + stack limit |
+|---|---|---|---|---|
+| Lion Cove | fixed | 4.00 | 3.69 | 3.70 |
+| Lion Cove | varying | 15.87 | 11.61 | 11.47 |
+| Skymont | fixed | 5.41 | 4.57 | 4.87 |
+| Skymont | varying | 18.44 | 14.81 | 14.85 |
+
+Decision: pair guest calls with host `call`/`ret` and check the stack limit.
+
+## Instruction sequences (`latency.c`)
+
+Cycles per step of a dependent chain, relative to a one-cycle chain measured around each sample.
+
+```
+                                    Lion C.  Skymont   cycles per step
+xor r,r chain (1 cycle)                1.00     1.00
+add r,imm chain                        0.18     0.25
+lea base+index*s+disp chain            1.97     2.00
+mov r,r + xor                          1.00     1.00
+store + load same addr chain           0.50     0.50
+xor [m],r rmw chain                    6.27     1.00
+movups store + load chain              7.32     6.99
+flags save, cmc lahf seto pext         8.24     7.98
+flags save, 2 setcc + shifts           7.96     6.02
+flags restore, pdep add sahf          10.42     7.98
+cmovcc chain                           1.00     1.00
+shlx chain                             1.00     1.00
+shl imm chain                          1.00     1.00
+rorx chain                             1.00     1.00
+shrd imm chain                         4.04    15.02
+imul chain                             3.00     3.99
+mulx high chain                        5.45     4.99
+div r32                                6.02     4.49
+div r64                               10.47     4.49
+lock cmpxchg                          20.50    16.04
+lock xadd                             20.08    15.03
+xchg [m],r                            19.96    15.01
+mov [m],r + mfence                    50.06    15.98
+mov [m],r + lock or [rsp]             32.32    15.98
+popcnt chain                           4.04     2.99
+lzcnt chain                            4.03     2.99
+movq x,r + movq r,x                    9.64    10.99
+gf2p8affineqb chain                    2.99     2.99
+pshufb chain                           1.00     1.00
+vmovq x,x (zero upper)                 1.00     1.00
+vinsertps zero upper                   1.00     1.00
+addsd chain                            2.00     2.00
+mulsd chain                            3.00     2.99
+fma chain                              3.99     3.99
+xor chain + cmp [m],0; jne             1.00     1.00
+load chain via [r9]                    4.99     4.99
+xor r,[m] from state                   1.00     1.00
+8 independent xor r,r                  2.35     2.03
+```
+
+Decisions: integer guest registers without a host register live in memory (store and reload cost half a cycle); vector registers get host registers first (reload costs seven); no read-modify-write on guest state on Lion Cove; `lock or` or `xchg` instead of `mfence`.
