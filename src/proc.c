@@ -1,11 +1,24 @@
 #include "file.h"
 
-NTSYSAPI NTSTATUS NTAPI RtlWaitOnAddress(const volatile void *, const void *, SIZE_T, LARGE_INTEGER *);
-NTSYSAPI void NTAPI RtlWakeAddressSingle(const void *);
-NTSYSAPI void NTAPI RtlWakeAddressAll(const void *);
-
 static u64 thread_start, worker_start;
 static u32 pthread_size, tsd_offset;
+
+void thread_addrs(u64 start, u64 worker, u32 size, u32 tsd)
+{
+    thread_start = start;
+    worker_start = worker;
+    pthread_size = size;
+    tsd_offset = tsd;
+    pool_start_addrs(worker, size, tsd);
+}
+
+void thread_addrs_get(u64 *start, u64 *worker, u32 *size, u32 *tsd)
+{
+    *start = thread_start;
+    *worker = worker_start;
+    *size = pthread_size;
+    *tsd = tsd_offset;
+}
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
@@ -128,19 +141,51 @@ static const Node *node_named(const char *name, u64 n)
     return nullptr;
 }
 
-static Ret process_args(u64 old, u64 len)
+static const char *leaf(const Task *t)
 {
-    extern u64 arg_lo, arg_hi;
-    extern u32 arg_count;
-    static u8 buf[1 << 18];
-    u64 n = 4, path = (strlen(exec_path) + 8) & ~7ull, strings = min(arg_hi - arg_lo, sizeof buf - path - 4);
-    if (!old) return give(0, len, nullptr, strings + path + 4);
-    memset(buf, 0, 4 + path);
-    memcpy(buf, &arg_count, 4);
-    strcpy((char *)buf + 4, exec_path);
-    n += path;
-    memcpy(buf + n, (void *)arg_lo, strings);
-    return give(old, len, buf, n + strings);
+    const char *s = strrchr(t->path, '/');
+    return s ? s + 1 : t->path;
+}
+
+static Ret process_args(u32 pid, u64 old, u64 len)
+{
+    lock();
+    Task *t = task_find(pid);
+    Ret r = fail(EINVAL);
+    if (t && t->args) r = give(old, len, t->args, old ? min(*(u64 *)len, t->args_size) : t->args_size);
+    unlock();
+    return r;
+}
+
+static void kinfo(const Task *t, u8 *k)
+{
+    u32 parent = t->parent ? t->parent->pid : 0, ids[4] = {501, 501, 20, 20};
+    u64 start[2] = {t->start / 1000000, t->start % 1000000};
+    memset(k, 0, 648);
+    memcpy(k, start, 16);
+    *(u32 *)(k + 32) = 0x4004 | (t->traced ? 0x800 : 0);
+    k[36] = t->state == TASK_ZOMBIE ? 5 : t->stopped ? 4 : 2;
+    memcpy(k + 40, &t->pid, 4);
+    strncpy((char *)k + 243, leaf(t), 16);
+    memcpy(k + 392, ids, 4);
+    memcpy(k + 420, ids + 1, 4);
+    memcpy(k + 560, &parent, 4);
+    memcpy(k + 564, &t->pgid, 4);
+}
+
+static Ret process_list(u32 by, u32 id, u64 old, u64 len)
+{
+    u64 n = 0, cap = old ? *(u64 *)len : 0;
+    lock();
+    for (Task *t = K->tasks; t; t = t->next) {
+        if (t->state == TASK_GONE || (by == 1 && t->pid != id) || (by == 2 && t->pgid != id)) continue;
+        if (old && n + 648 <= cap) kinfo(t, (u8 *)old + n);
+        else if (old) break;
+        n += 648;
+    }
+    unlock();
+    *(u64 *)len = n;
+    return ok(0);
 }
 
 static Ret sysctl(const u32 *mib, u32 n, u64 old, u64 len, u64 new, u64 newlen)
@@ -156,16 +201,8 @@ static Ret sysctl(const u32 *mib, u32 n, u64 old, u64 len, u64 new, u64 newlen)
     }
     if (n == 2 && mib[0] == 0x7000) return give_node(&nodes[mib[1]], old, len);
     if (n == 2 && mib[0] == 1 && mib[1] == 59) return give(old, len, &(u64){ARENA_HI - (56 << 20)}, 8);
-    if (n == 3 && mib[0] == 1 && (mib[1] == 49 || mib[1] == 38)) return mib[2] == task->pid ? process_args(old, len) : fail(EINVAL);
-    if (n == 4 && mib[0] == 1 && mib[1] == 14) {
-        u8 k[648] = {};
-        memcpy(k + 40, &task->pid, 4);
-        k[36] = 2;
-        memcpy(k + 560, &task->ppid, 4);
-        const char *leaf = strrchr(exec_path, '/');
-        strncpy((char *)k + 243, leaf ? leaf + 1 : exec_path, 16);
-        return give(old, len, k, sizeof k);
-    }
+    if (n == 3 && mib[0] == 1 && (mib[1] == 49 || mib[1] == 38)) return process_args(mib[2], old, len);
+    if (n == 4 && mib[0] == 1 && mib[1] == 14) return process_list(mib[2], mib[3], old, len);
     for (u32 i = 0; i < countof(nodes) && n == 2; i++)
         if (nodes[i].mib0 && nodes[i].mib0 == mib[0] && nodes[i].mib1 == mib[1]) return give_node(&nodes[i], old, len);
     tracef("sysctl %u.%u (%u) is missing\n", mib[0], n > 1 ? mib[1] : 0, n);
@@ -216,45 +253,68 @@ static Ret code_sign(u32 op, u64 buf, u64 size)
     return op == 1 || op == 2 || op == 3 || op == 8 || op == 9 || op == 12 ? ok(0) : fail(EINVAL);
 }
 
-static Ret process_info(u32 call, u32 pid, u32 flavor, u64 arg, u64 buf, u32 size)
+static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
 {
-    (void)arg;
-    if (call == 2 && pid != task->pid && pid) return fail(ESRCH);
-    if (call == 2) {
-        if (flavor == 11) {
-            u32 n = (u32)strlen(exec_path) + 1;
-            if (size < n) return fail(ENOMEM);
-            memcpy((void *)buf, exec_path, n);
-            return ok(n);
-        }
-        if (flavor == 3 || flavor == 13) {
-            u8 b[136] = {};
-            u32 w[10] = {0x4000, 2, 0, task->pid, task->ppid, 501, 20, 501, 20, 501};
-            memcpy(b, w, 40);
-            const char *leaf = strrchr(exec_path, '/');
-            strncpy((char *)b + 48, leaf ? leaf + 1 : exec_path, 15);
-            strncpy((char *)b + 64, leaf ? leaf + 1 : exec_path, 31);
-            u32 n = min(size, 136u);
-            if (flavor == 13) {
-                u32 s[8] = {task->pid, task->ppid, task->pid, 2};
-                u8 o[64] = {};
-                memcpy(o, s, 16);
-                strncpy((char *)o + 16, leaf ? leaf + 1 : exec_path, 15);
-                n = min(size, 64u);
-                memcpy((void *)buf, o, n);
-                return ok(n);
-            }
-            memcpy((void *)buf, b, n);
-            return ok(n);
-        }
-        if (flavor == 17) {
-            memset((void *)buf, 0, size);
-            return ok(size);
-        }
-    }
     if (call == 5 || call == 8 || call == 15) return ok(0);
-    tracef("proc_info %u flavor %u\n", call, flavor);
-    return fail(EINVAL);
+    lock();
+    Ret r = fail(ESRCH);
+    u8 b[232] = {};
+    u32 n = 0;
+    if (call == 1) {
+        for (Task *t = K->tasks; t; t = t->next) {
+            if (t->state == TASK_GONE || (flavor == 2 && t->pgid != pid) || (flavor == 6 && (!t->parent || t->parent->pid != pid))) continue;
+            if (buf && n + 4 <= size) *(u32 *)(buf + n) = t->pid;
+            n += 4;
+        }
+        unlock();
+        return ok(buf ? min(n, size) : n + 80);
+    }
+    Task *t = task_find(pid ? pid : task->pid);
+    if (call == 2 && t) {
+        u32 parent = t->parent ? t->parent->pid : 0;
+        u64 start[2] = {t->start / 1000000, t->start % 1000000};
+        r = fail(EINVAL);
+        switch (flavor) {
+        case 2: case 3: {
+            u32 w[12] = {0x4000, t->state == TASK_ZOMBIE ? 5 : 2, 0, t->pid, parent, 501, 20, 501, 20, 501, 20};
+            memcpy(b, w, 48);
+            strncpy((char *)b + 48, leaf(t), 15);
+            strncpy((char *)b + 64, leaf(t), 31);
+            memcpy(b + 96, &t->nfds, 4);
+            memcpy(b + 100, &t->pgid, 4);
+            memcpy(b + 120, start, 16);
+            n = flavor == 2 ? 232 : 136;
+            break;
+        }
+        case 4: n = 96; break;
+        case 11: {
+            n = (u32)strlen(t->path) + 1;
+            if (size >= n) memcpy((void *)buf, t->path, n), r = ok(n);
+            else r = fail(ENOMEM);
+            unlock();
+            return r;
+        }
+        case 13: {
+            u32 s[4] = {t->pid, parent, t->pgid, 2}, ids[7] = {0x4000, 501, 20, 501, 20, 501, 20};
+            memcpy(b, s, 16);
+            strncpy((char *)b + 16, leaf(t), 15);
+            memcpy(b + 32, ids, 28);
+            n = 64;
+            break;
+        }
+        case 17: {
+            u64 id[7] = {t->pid, t->pid, t->pid, 0, parent};
+            memcpy(b, id, 56);
+            n = 56;
+            break;
+        }
+        }
+        if (n && size >= n) memcpy((void *)buf, b, n), r = ok(n);
+        else if (n) r = fail(ENOMEM);
+    }
+    unlock();
+    if (!n) tracef("proc_info %u flavor %u\n", call, flavor);
+    return r;
 }
 
 static DWORD WINAPI start_thread(void *p)
@@ -262,6 +322,7 @@ static DWORD WINAPI start_thread(void *p)
     Cpu *c = p;
     self = (Thread *)c->ex_addr;
     c->ex_addr = 0;
+    self->wintid = GetCurrentThreadId();
     run(c);
     return 0;
 }
@@ -271,8 +332,9 @@ static Ret thread_create(u64 func, u64 arg, u64 stack, u64 pthread, u32 flags)
     Cpu *c = _aligned_malloc(sizeof *c, 64);
     memset(c, 0, sizeof *c);
     lock();
-    Thread *t = thread_new();
+    Thread *t = thread_new(task);
     t->pthread = pthread;
+    t->sigmask = self->sigmask;
     u32 port = give_right(task, t->self, RIGHT_SEND);
     unlock();
     c->pc = thread_start;
@@ -301,25 +363,6 @@ static Ret thread_finish(Cpu *c, u64 stack, u64 size, u32 port, u32 sem)
     thread_end();
     _aligned_free(c);
     ExitThread(0);
-}
-
-static Ret address_wait(u32 op, u64 at, u64 value, u64 ns, u64 value2)
-{
-    (void)value2;
-    u32 kind = op & 0xFF;
-    u64 size = kind >= 4 ? 8 : 4;
-    LARGE_INTEGER t = {.QuadPart = -(i64)((ns + 99) / 100)};
-    NTSTATUS st = RtlWaitOnAddress((void *)at, &value, size, ns ? &t : nullptr);
-    i32 err = st == STATUS_TIMEOUT ? ETIMEDOUT : 0;
-    if (!err) return ok(0);
-    return op & 0x1000000 ? ok((u64)-(i64)err) : fail(err);
-}
-
-static Ret address_wake(u32 op, u64 at)
-{
-    if (op & 0x100) RtlWakeAddressAll((void *)at);
-    else RtlWakeAddressSingle((void *)at);
-    return ok(0);
 }
 
 static Ret time_of_day(u64 tv, u64 zone, u64 mach)
@@ -362,21 +405,17 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     bool known = true;
     Ret r = file_call(n, a, &known);
     if (known) return r;
+    if (known = true, r = sync_call(n, a, &known), known) return r;
+    if (known = true, r = event_call(c, n, a, &known), known) return r;
+    if (known = true, r = pool_call(c, n, a, &known), known) return r;
+    if (known = true, r = sock_call(n, a, &known), known) return r;
+    if (known = true, r = signal_call(c, n, a, &known), known) return r;
+    if (known = true, r = task_call(c, n, a, &known), known) return r;
     switch (n) {
-    case 1:
-        fflush(stdout);
-        TerminateProcess(GetCurrentProcess(), (UINT)a[0] & 255);
-        return ok(0);
-    case 20: return ok(task->pid);
-    case 39: return ok(task->ppid);
+    case 286: if (a[0]) *(u32 *)a[0] = 501, *(u32 *)a[1] = 20; return fail(ESRCH);
     case 24: case 25: return ok(501);
     case 43: case 47: return ok(20);
     case 79: if (a[0]) *(u32 *)a[1] = 20; return ok(1);
-    case 81: case 151: case 310: return ok(task->pid);
-    case 82: case 147: return ok(task->pid);
-    case 37: case 328: return a[1] ? fail(ESRCH) : ok(0);
-    case 46: case 48: case 53: case 329: return n != 53 && a[1] ? ok(0) : ok(0);
-    case 52: return ok(0);
     case 65: case 75: case 78: case 203: case 204: case 324: case 325: return ok(0);
     case 73: return vm_unmap(a[0], a[1]) ? fail(EINVAL) : ok(0);
     case 74: return vm_protect(a[0], a[1], (u32)a[2] & 7) ? fail(ENOMEM) : ok(0);
@@ -396,21 +435,20 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 294: if (a[0] + 1 > 1) *(u64 *)a[0] = cache_base; return ok(0);
     case 327: return ok(0);
-    case 336: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[3], a[4], (u32)a[5]);
+    case 336: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[4], (u32)a[5]);
     case 360: return thread_create(a[0], a[1], a[2], a[3], (u32)a[4]);
     case 361: return thread_finish(c, a[0], a[1], (u32)a[2], (u32)a[3]);
     case 366: {
-        thread_start = a[0];
-        worker_start = a[1];
-        pthread_size = (u32)a[2];
+        u32 tsd = 0;
         if (a[3] && a[4] >= 48) {
             u8 *d = (u8 *)a[3];
             u64 qos = 0x10FF, hint = 0x16F000000000;
-            tsd_offset = rd32(d + 24);
+            tsd = rd32(d + 24);
             memcpy(d + 16, &qos, 8);
             memcpy(d + 36, &hint, 8);
             *(u32 *)(d + 44) = 0x100 | 3;
         }
+        thread_addrs(a[0], a[1], (u32)a[2], tsd);
         return ok(0x400000DF);
     }
     case 372: return ok(self->tid);
@@ -432,10 +470,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 483: return fail(EPERM);
     case 478: return ok(0);
     case 500: return file_random(a[0], a[1]);
-    case 515: return address_wait((u32)a[0], a[1], a[2], (u32)a[3] * 1000ull, 0);
-    case 544: return address_wait((u32)a[0], a[1], a[2], a[3], a[4]);
-    case 516: return address_wake((u32)a[0], a[1]);
-    case 521: tracef("abort: %s\n", (const char *)a[4]); dump(c); fflush(stdout); TerminateProcess(GetCurrentProcess(), 134);
+    case 521: tracef("abort: %s\n", (const char *)a[4]); dump(c); task_exit(6);
     case 550: return map_with_linking((const u8 *)a[0], (u32)a[1], (const u8 *)a[2], (u32)a[3]);
     }
     tracef("[%u] %s (%u) is missing\n", task->pid, call_name(n), n);

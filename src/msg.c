@@ -3,7 +3,7 @@
 
 enum {
     SEND = 1, RCV = 2, RCV_LARGE = 4, RCV_LARGE_IDENTITY = 8, SEND_TIMEOUT = 0x10, RCV_TIMEOUT = 0x100,
-    SEND_INVALID_DATA = 0x10000002, SEND_INVALID_DEST, SEND_TIMED_OUT, SEND_INVALID_RIGHT = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY,
+    SEND_INVALID_DATA = 0x10000002, SEND_INVALID_DEST, SEND_TIMED_OUT, SEND_INTERRUPTED = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY, SEND_INVALID_RIGHT,
     SEND_INVALID_MEMORY = 0x1000000C, SEND_INVALID_TYPE = 0x1000000F,
     RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT, RCV_TOO_LARGE, RCV_PORT_DIED = 0x10004009, RCV_INTERRUPTED = 0x10004005,
     COMPLEX = 0x80000000, HEADER = 24,
@@ -50,20 +50,6 @@ void msg_free(Msg *m)
         else drop_right(m->remote, m->remote_type);
     }
     free_shell(m);
-}
-
-void msg_post(Port *p, Msg *m)
-{
-    if (p->dead) {
-        msg_free(m);
-        return;
-    }
-    m->next = nullptr;
-    if (p->tail) p->tail->next = m;
-    else p->head = m;
-    p->tail = m;
-    p->count++;
-    if (!wake_one(p) && p->set) wake_all(p->set);
 }
 
 static u32 copy_ports(Desc *d, const u32 *names, u32 disposition)
@@ -191,11 +177,12 @@ static u32 send(const MsgArgs *a)
         return 0;
     }
     while (p->count >= p->qlimit && m->remote_type != MOVE_ONCE && !p->dead) {
-        if (a->opts & SEND_TIMEOUT && (!a->timeout || sleep_on(&p->qlimit, a->deadline) == ETIMEDOUT)) {
+        bool timed = a->opts & SEND_TIMEOUT;
+        i32 r = timed && !a->timeout ? ETIMEDOUT : sleep_on(&p->qlimit, timed ? a->deadline : FOREVER);
+        if (r) {
             msg_free(m);
-            return SEND_TIMED_OUT;
+            return r == EINTR ? SEND_INTERRUPTED : SEND_TIMED_OUT;
         }
-        if (!(a->opts & SEND_TIMEOUT)) sleep_on(&p->qlimit, FOREVER);
     }
     msg_post(p, m);
     return 0;
@@ -207,30 +194,10 @@ static u32 trailer_size(u32 elements)
     return sizes[min(elements, 7u)];
 }
 
-static u32 receive(const MsgArgs *a)
+u32 msg_bytes(const Port *p, u64 opts) { return ((p->head->size + 3) & ~3u) + trailer_size(opts >> 24 & 15); }
+
+u32 msg_take(const MsgArgs *a, Port *p, u32 *aux)
 {
-    Entry *e = entry_of(task, a->rcv_name);
-    if (!e || !(e->bits & (RIGHT_RECEIVE | RIGHT_SET))) return RCV_INVALID_NAME;
-    Port *on = e->port, *p;
-    port_ref(on);
-    for (;;) {
-        p = on;
-        if (on->kind == PORT_SET)
-            for (p = on->members; p && !p->head; p = p->set_next);
-        if (p && p->head) break;
-        u32 err = on->dead ? RCV_PORT_DIED : a->opts & RCV_TIMEOUT && !a->timeout ? RCV_TIMED_OUT : 0;
-        if (!err && sleep_on(on, a->opts & RCV_TIMEOUT ? a->deadline : FOREVER) == ETIMEDOUT && !on->head && on->kind != PORT_SET) err = RCV_TIMED_OUT;
-        else if (!err && a->opts & RCV_TIMEOUT && mach_time() >= a->deadline) {
-            bool any = on->head;
-            for (Port *q = on->members; q && !any; q = q->set_next) any = q->head;
-            if (!any) err = RCV_TIMED_OUT;
-        }
-        if (err) {
-            port_unref(on);
-            return err;
-        }
-    }
-    port_unref(on);
     Msg *m = p->head;
     u32 body = (m->size + 3) & ~3u, trailer = trailer_size(a->opts >> 24 & 15);
     u32 *h = (u32 *)a->rcv;
@@ -267,11 +234,31 @@ static u32 receive(const MsgArgs *a)
         if (n) memcpy((void *)a->aux_rcv, m->aux, n);
         else memset((void *)a->aux_rcv, 0, 8);
         *(u32 *)a->aux_rcv = n;
+        if (aux) *aux = n;
     }
     if (m->remote_type == MOVE_ONCE) p->sorights--, port_unref(p);
     else drop_right(p, MOVE_SEND);
     free_shell(m);
     return 0;
+}
+
+static u32 receive(const MsgArgs *a)
+{
+    Entry *e = entry_of(task, a->rcv_name);
+    if (!e || !(e->bits & (RIGHT_RECEIVE | RIGHT_SET))) return RCV_INVALID_NAME;
+    Port *on = e->port, *p;
+    port_ref(on);
+    while (!(p = port_ready(on))) {
+        bool timed = a->opts & RCV_TIMEOUT;
+        i32 r = timed && !a->timeout ? ETIMEDOUT : on->dead ? 0 : sleep_on(on, timed ? a->deadline : FOREVER);
+        if (!r && !on->dead) continue;
+        if (r && port_ready(on)) continue;
+        u32 err = on->dead ? RCV_PORT_DIED : r == EINTR ? RCV_INTERRUPTED : RCV_TIMED_OUT;
+        port_unref(on);
+        return err;
+    }
+    port_unref(on);
+    return msg_take(a, p, nullptr);
 }
 
 u32 mach_msg(MsgArgs *a)

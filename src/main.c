@@ -38,6 +38,30 @@ static int cmd_prepare(wchar_t **a)
     return 0;
 }
 
+static int cmd_serve(wchar_t **a)
+{
+    server_main(a[0]);
+    return 0;
+}
+
+static int cmd_guest(wchar_t **a)
+{
+    guest_main(a[0]);
+    return 0;
+}
+
+static int cmd_ps(wchar_t **a)
+{
+    list_main(a[0]);
+    return 0;
+}
+
+static int cmd_stop(wchar_t **a)
+{
+    stop_main(a[0]);
+    return 0;
+}
+
 static const struct {
     const wchar_t *name;
     int args;
@@ -49,6 +73,10 @@ static const struct {
     {L"unapfs", 2, cmd_unapfs, "unapfs <image> <dir>"},
     {L"undmg", 2, cmd_undmg, "undmg <image.dmg> <image>"},
     {L"prepare", 1, cmd_prepare, "prepare <root>"},
+    {L"ps", 1, cmd_ps, "ps <root>"},
+    {L"stop", 1, cmd_stop, "stop <root>"},
+    {L"serve", 1, cmd_serve},
+    {L"guest", 1, cmd_guest},
 };
 
 int wmain(int argc, wchar_t **argv)
@@ -60,11 +88,11 @@ int wmain(int argc, wchar_t **argv)
             args[i - 3] = malloc((size_t)n);
             WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, args[i - 3], n, nullptr, nullptr);
         }
-        return run_program(argv[2], argc - 3, args);
+        return client_main(argv[2], argc - 3, args);
     }
     for (u32 i = 0; i < countof(commands); i++)
         if (argc == commands[i].args + 2 && !wcscmp(argv[1], commands[i].name)) return commands[i].run(argv + 2);
-    for (u32 i = 0; i < countof(commands); i++) fprintf(stderr, "%s quince %s\n", i ? "      " : "usage:", commands[i].help);
+    for (u32 i = 0; i < countof(commands) && commands[i].help; i++) fprintf(stderr, "%s quince %s\n", i ? "      " : "usage:", commands[i].help);
     fprintf(stderr, "       quince run <root> <program> [arguments]\n");
     return 2;
 }

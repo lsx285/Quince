@@ -1,4 +1,4 @@
-#include "kern.h"
+#include "file.h"
 
 Port *port_new(u32 kind, u64 object)
 {
@@ -162,31 +162,78 @@ void drop_right(Port *p, u8 carried)
     port_unref(p);
 }
 
-static void leave_set(Port *p)
+static void unlink_member(Link *l)
 {
-    if (!p->set) return;
-    Port **m = &p->set->members;
-    while (*m != p) m = &(*m)->set_next;
-    *m = p->set_next;
-    p->set = nullptr;
+    Link **a = &l->port->sets, **b = &l->set->members;
+    while (*a != l) a = &(*a)->port_next;
+    *a = l->port_next;
+    while (*b != l) b = &(*b)->set_next;
+    *b = l->set_next;
+    kfree(l, sizeof *l);
+}
+
+void leave_sets(Port *p)
+{
+    while (p->sets) unlink_member(p->sets);
+}
+
+void port_leave(Port *p, Port *set)
+{
+    for (Link *l = p->sets; l; l = l->port_next)
+        if (l->set == set) {
+            unlink_member(l);
+            return;
+        }
+}
+
+static void announce(Port *p)
+{
+    notes_fire(p->notes, 0);
+    for (Link *l = p->sets; l; l = l->port_next) notes_fire(l->set->notes, 0);
+    if (wake_one(p)) return;
+    for (Link *l = p->sets; l; l = l->port_next)
+        if (wake_one(l->set)) return;
 }
 
 void port_join(Port *p, Port *set)
 {
-    leave_set(p);
-    if (!set) return;
-    p->set = set;
-    p->set_next = set->members;
-    set->members = p;
-    if (p->head) wake_all(set);
+    port_leave(p, set);
+    Link *l = kalloc(sizeof *l);
+    *l = (Link){p, set, p->sets, set->members};
+    p->sets = set->members = l;
+    if (p->head) announce(p);
+}
+
+Port *port_ready(Port *p)
+{
+    if (p->kind != PORT_SET) return p->head ? p : nullptr;
+    for (Link *l = p->members; l; l = l->set_next)
+        if (l->port->head) return l->port;
+    return nullptr;
+}
+
+void msg_post(Port *p, Msg *m)
+{
+    if (p->dead) {
+        msg_free(m);
+        return;
+    }
+    m->next = nullptr;
+    if (p->tail) p->tail->next = m;
+    else p->head = m;
+    p->tail = m;
+    p->count++;
+    announce(p);
 }
 
 void port_destroy(Port *p)
 {
     p->dead = true;
     p->receiver = nullptr;
-    leave_set(p);
-    while (p->members) leave_set(p->members);
+    leave_sets(p);
+    while (p->members) unlink_member(p->members);
+    notes_fire(p->notes, 0);
+    note_detach_all(&p->notes);
     while (p->head) {
         Msg *m = p->head;
         p->head = m->next;
@@ -194,6 +241,8 @@ void port_destroy(Port *p)
     }
     p->count = 0;
     wake_all(p);
+    wake_all(&p->qlimit);
+    if (p->kind == PORT_FILE && p->object) file_drop((File *)p->object), p->object = 0;
     if (p->no_senders) {
         Port *to = p->no_senders;
         p->no_senders = nullptr;
@@ -259,7 +308,7 @@ i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
     case MOVE_RECEIVE:
         if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;
         *carried = MOVE_RECEIVE;
-        leave_set(p);
+        leave_sets(p);
         p->receiver = nullptr;
         if (e->bits & RIGHT_SEND) e->bits = RIGHT_SEND;
         else free_entry(t, e);
@@ -344,4 +393,22 @@ u32 give_carried(Task *t, Port *p, u8 carried)
     else p->sorights--;
     port_unref(p);
     return name;
+}
+
+void names_free(Task *t)
+{
+    for (u32 i = 1; i < t->cap; i++) {
+        Entry *e = &t->names[i];
+        if (!e->port) continue;
+        u32 name = name_of(t, e), bits = e->bits;
+        if (bits & RIGHT_ONCE) drop_entry(t, name, RIGHT_ONCE, -1);
+        else if (bits & RIGHT_DEAD) drop_entry(t, name, RIGHT_DEAD, -(i32)e->urefs);
+        else {
+            if (bits & RIGHT_SEND) drop_entry(t, name, RIGHT_SEND, -(i32)e->urefs);
+            if (bits & (RIGHT_RECEIVE | RIGHT_SET)) drop_entry(t, name, bits & (RIGHT_RECEIVE | RIGHT_SET), -1);
+        }
+    }
+    kfree(t->names, t->cap * sizeof *t->names);
+    t->names = nullptr;
+    t->cap = 0;
 }

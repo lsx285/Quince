@@ -22,7 +22,9 @@ typedef struct Cpu {
     u64 pc;
     u32 nzcv, fpcr, fpsr, stop;
     u64 tpidr, tpidrro;
-    u64 ex_addr, ex_val[2];
+    u64 ex_addr, ex_val[2], fault, arg0, arg1;
+    u32 flags0, irq;
+    bool interrupted;
     V v[32];
 } Cpu;
 

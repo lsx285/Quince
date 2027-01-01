@@ -2,23 +2,23 @@
 #include "kern.h"
 #include "errno.h"
 
-enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK };
+enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM };
 enum {
     O_ACCMODE = 3, O_NONBLOCK = 4, O_APPEND = 8, O_NOFOLLOW = 0x100, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800, O_EVTONLY = 0x8000,
     O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_NOFOLLOW_ANY = 0x20000000,
     AT_FDCWD = -2, FDS = 10240,
 };
 
-typedef struct {
+struct File {
     HANDLE h, at;
-    u32 kind, flags;
-    volatile long refs;
+    u32 kind, flags, refs, size;
+    void *obj;
     u8 *dir;
     u32 dir_pos, dir_len;
-    bool dir_end;
+    bool dir_end, away, lock;
     u64 cookie;
     char path[];
-} File;
+};
 
 typedef struct {
     u64 ino, size, alloc, rdev;
@@ -26,11 +26,43 @@ typedef struct {
     u32 mode, nlink, attrs;
 } Stat;
 
-void files_init(void);
+File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj);
 File *file_get(i32 fd);
+void files_release(void);
+void file_drop(File *f);
+File *file_export(File *f);
+File *file_import(File *f);
 i32 fd_add(File *f, bool cloexec, i32 from);
-extern char cwd[1024];
+i32 fd_put(i32 fd, File *f, bool cloexec);
+i32 fd_close(i32 fd);
+Ret do_open(i32 dir, const char *path, u32 flags, u32 mode);
+Ret change_dir(const char *path);
 i32 path_at(i32 dir, const char *path, bool follow, char *real);
 Ret file_call(u32 n, const u64 *a, bool *known);
 i32 stat_handle(HANDLE h, Stat *s);
+i32 stat_path(i32 dir, const char *path, bool follow, Stat *s);
 Ret file_random(u64 buf, u64 n);
+
+Sock *sock_new(u32 type);
+void sock_pair(Sock *a, Sock *b);
+void sock_close(Sock *s);
+Ret sock_read(File *f, void *buf, u64 n, u32 flags);
+Ret sock_write(File *f, const void *buf, u64 n, u32 flags);
+Ret sock_call(u32 n, const u64 *a, bool *known);
+u64 sock_space(const Sock *s, bool *eof);
+
+Ret event_call(Cpu *c, u32 n, const u64 *a, bool *known);
+void kq_close(Kq *q);
+u64 pool_timers(Task *t);
+bool file_ready(File *f, bool write, i64 *data, bool *eof);
+
+Ret pool_call(Cpu *c, u32 n, const u64 *a, bool *known);
+void pool_create(Task *t);
+u32 pool_events(Kq *q, u64 list, u32 room, u64 *top, u32 bucket);
+Ret kq_change(Kq *q, const u64 *changes, u32 n, u32 size, u64 out, u32 nout, u32 *errors);
+void pool_start_addrs(u64 start, u64 size, u32 tsd);
+
+Ret sync_call(u32 n, const u64 *a, bool *known);
+Ret signal_call(Cpu *c, u32 n, const u64 *a, bool *known);
+Ret task_call(Cpu *c, u32 n, const u64 *a, bool *known);
+_Noreturn void task_exit(u32 status);

@@ -1,4 +1,9 @@
 #include "guest.h"
+#include <psapi.h>
+
+void *kalloc(u64 size);
+void kernel_lock(void);
+void kernel_unlock(void);
 
 #pragma comment(lib, "onecore.lib")
 
@@ -375,4 +380,104 @@ void vm_release(HANDLE section)
     for (u32 i = 0; i < count && !used; i++) used = regions[i].section == section;
     ReleaseSRWLockShared(&lock);
     if (!used) CloseHandle(section);
+}
+
+void vm_export(HANDLE to, Region **out, u32 *n, u32 *size)
+{
+    HANDLE me = GetCurrentProcess();
+    AcquireSRWLockShared(&lock);
+    Region *v = malloc(count * sizeof *v);
+    u32 k = count;
+    memcpy(v, regions, k * sizeof *v);
+    for (u32 i = 0; i < k; i++) {
+        if (!v[i].section) continue;
+        u32 j = i;
+        while (j && regions[j - 1].section != regions[i].section) j--;
+        if (j) v[i].section = v[j - 1].section;
+        else if (!DuplicateHandle(me, regions[i].section, to, &v[i].section, 0, FALSE, DUPLICATE_SAME_ACCESS)) die("fork: cannot pass a mapping (%lu)", GetLastError());
+    }
+    ReleaseSRWLockShared(&lock);
+    kernel_lock();
+    Region *s = kalloc(k * sizeof *s);
+    memcpy(s, v, k * sizeof *s);
+    *size = k * sizeof *s;
+    *n = k;
+    *out = s;
+    kernel_unlock();
+    free(v);
+}
+
+static bool same_region(const Region *a, const Region *b)
+{
+    if (a->start != b->start || a->end != b->end || a->kind != b->kind || a->prot != b->prot || a->off != b->off) return false;
+    return a->kind != R_FILE || CompareObjectHandles(a->section, b->section);
+}
+
+static void copy_pages(u64 a, u64 e, HANDLE from, bool anon)
+{
+    static u8 buf[1 << 20];
+    static const u8 zero[4096];
+    for (u64 at = a; at < e;) {
+        u64 n = min(e - at, sizeof buf);
+        SIZE_T got;
+        if (!ReadProcessMemory(from, (void *)at, buf, n, &got)) die("fork: cannot read %llx+%llx (%lu)", at, n, GetLastError());
+        for (u64 o = 0; o < n; o += 4096) {
+            if (anon ? !memcmp(buf + o, zero, 4096) : !memcmp(buf + o, (void *)(at + o), 4096)) continue;
+            memcpy((void *)(at + o), buf + o, 4096);
+        }
+        at += n;
+    }
+}
+
+static void copy_region(const Region *r, HANDLE from)
+{
+    u64 size = r->end - r->start;
+    DWORD old;
+    if (r->kind == R_FILE) {
+        if (r->prot & PROT_X) return;
+        u64 n = size / 4096;
+        PSAPI_WORKING_SET_EX_INFORMATION *ws = malloc(n * sizeof *ws);
+        for (u64 i = 0; i < n; i++) ws[i].VirtualAddress = (void *)(r->start + i * 4096);
+        K32QueryWorkingSetEx(from, ws, (DWORD)(n * sizeof *ws));
+        for (u64 i = 0, j; i < n; i = j) {
+            j = i + 1;
+            if (!ws[i].VirtualAttributes.Valid || ws[i].VirtualAttributes.Shared) continue;
+            while (j < n && ws[j].VirtualAttributes.Valid && !ws[j].VirtualAttributes.Shared) j++;
+            u64 a = r->start + i * 4096, e = r->start + j * 4096;
+            VirtualProtect((void *)a, e - a, PAGE_WRITECOPY, &old);
+            copy_pages(a, e, from, false);
+            if (!(r->prot & PROT_W)) VirtualProtect((void *)a, e - a, win_prot(r->prot, r->kind), &old);
+        }
+        free(ws);
+        return;
+    }
+    MEMORY_BASIC_INFORMATION m;
+    for (u64 at = r->start; at < r->end; at = (u64)m.BaseAddress + m.RegionSize) {
+        if (!VirtualQueryEx(from, (void *)at, &m, sizeof m)) return;
+        if (m.State != MEM_COMMIT || m.Protect == PAGE_NOACCESS) continue;
+        u64 e = min(r->end, (u64)m.BaseAddress + m.RegionSize);
+        if (r->kind == R_LAZY) VirtualAlloc((void *)at, e - at, MEM_COMMIT, PAGE_READWRITE);
+        else VirtualProtect((void *)at, e - at, PAGE_READWRITE, &old);
+        copy_pages(at, e, from, true);
+        if (r->prot != (PROT_R | PROT_W)) VirtualProtect((void *)at, e - at, win_prot(r->prot, r->kind), &old);
+    }
+}
+
+void vm_adopt(const Region *v, u32 n, HANDLE from)
+{
+    AcquireSRWLockExclusive(&lock);
+    for (u32 i = 0; i < count;) {
+        u32 k = 0;
+        while (k < n && !same_region(&regions[i], &v[k])) k++;
+        if (k < n) i++;
+        else unmap_locked(regions[i].start, regions[i].end), i = 0;
+    }
+    for (u32 i = 0; i < n; i++) {
+        u32 at = find(v[i].start);
+        if ((at == count || regions[at].start >= v[i].end) && !add(v[i].start, v[i].end - v[i].start, v[i].prot, v[i].kind, v[i].section, v[i].off, v[i].tag))
+            die("fork: cannot map %llx (%lu)", v[i].start, GetLastError());
+    }
+    for (u32 i = 0; i < n; i++)
+        if (v[i].kind != R_SHARED) copy_region(&v[i], from);
+    ReleaseSRWLockExclusive(&lock);
 }

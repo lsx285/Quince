@@ -58,11 +58,16 @@ static void call(Cpu *c)
         return;
     }
     if (!n) n = (i64)a[0], memmove(a, c->x + 1, 56);
+    c->arg0 = c->x[0];
+    c->arg1 = c->x[1];
+    c->flags0 = c->nzcv;
     Ret r = bsd_call(c, (u32)n, a);
     if (trace) {
         bool path = n == 5 || n == 33 || n == 58 || n == 338 || n == 340 || n == 220 || n == 274;
         tracef("[%u] %s(%llx%s%s%s, %llx, %llx, %llx) = %llx err %d\n", task->pid, call_name((u32)n), a[0], path ? " \"" : "", path ? (char *)a[0] : "", path ? "\"" : "", a[1], a[2], a[3], r.v0, r.err);
     }
+    if (r.err == -1) return;
+    c->interrupted = r.err == EINTR;
     if (r.err) {
         c->x[0] = (u64)r.err;
         c->nzcv |= FC;
@@ -73,51 +78,47 @@ static void call(Cpu *c)
     }
 }
 
+static thread_local Cpu *current;
+
 void run(Cpu *c)
 {
+    current = c;
+    self->cpu = (u64)c;
     for (;;) {
         c->stop = 0;
-        while (!cpu_step(c));
+        while (!c->irq && !cpu_step(c));
         if (c->stop == STOP_SVC) {
             call(c);
-            continue;
+            files_release();
+        } else if (c->stop) {
+            tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
+            lock();
+            signal_task(task, c->stop == STOP_BRK ? 5 : 4, self);
+            unlock();
         }
-        tracef("%s at %llx (%08x)\n", c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
-        dump(c);
-        TerminateProcess(GetCurrentProcess(), c->stop == STOP_BRK ? 133 : 132);
+        c->irq = 0;
+        if (signal_due(self)) signal_deliver(c);
+        c->interrupted = false;
     }
 }
 
-static thread_local Cpu *current;
-
-static LONG CALLBACK crash(EXCEPTION_POINTERS *e)
+static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
 {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
-    tracef("fault %lx at %llx, host %p\n", r->ExceptionCode, r->ExceptionInformation[1], r->ExceptionAddress);
+    tracef("fault %lx at %llx, host %llx\n", r->ExceptionCode, r->ExceptionInformation[1], (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
     if (current) dump(current);
+    if (self) unlock_if_held(), task_exit(11);
     TerminateProcess(GetCurrentProcess(), 139);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-int run_program(const wchar_t *dir, int argc, char **argv)
+void watch_crashes(void) { AddVectoredExceptionHandler(0, on_crash); }
+
+void guest_trap(Cpu *c, u64 at)
 {
-    static Cpu c;
-    char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/Users/quince", "USER=quince", "TMPDIR=/tmp/", "TERM=xterm-256color", "LANG=en_US.UTF-8", nullptr, nullptr};
-    char extra[1024];
-    if (GetEnvironmentVariableA("QUINCE_ENV", extra, sizeof extra)) env[6] = extra;
-    trace = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);
-    (void)argc;
-    AddVectoredExceptionHandler(1, crash);
-    vm_init();
-    vfs_init(dir);
-    Image im;
-    kernel_init(argv[0]);
-    files_init();
-    load_process(argv[0], argv, env, &im);
-    c.pc = im.entry;
-    c.x[31] = im.sp;
-    current = &c;
-    run(&c);
-    return 0;
+    c->fault = at;
+    lock();
+    signal_task(task, 11, self);
+    unlock();
 }

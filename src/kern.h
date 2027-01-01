@@ -5,15 +5,15 @@
 #define KERNEL_SIZE (4ull << 30)
 #define FOREVER (~0ull)
 
-enum { NAMES = 64, CHANNELS = 1024 };
+enum { NAMES = 64, CHANNELS = 1024, THREADS = 16384 };
 enum {
     RIGHT_SEND = 1 << 16, RIGHT_RECEIVE = 1 << 17, RIGHT_ONCE = 1 << 18, RIGHT_SET = 1 << 19, RIGHT_DEAD = 1 << 20,
     MOVE_RECEIVE = 16, MOVE_SEND, MOVE_ONCE, COPY_SEND, MAKE_SEND, MAKE_ONCE,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_LAUNCHD };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_LAUNCHD, PORT_FILE };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
-    KERN_NAME_EXISTS = 13, KERN_INVALID_NAME = 15, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
+    KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
     KERN_TERMINATED = 37, KERN_NOT_SUPPORTED = 46, KERN_OPERATION_TIMED_OUT = 49, MIG_BAD_ID = -303,
 };
 
@@ -22,6 +22,12 @@ typedef struct Thread Thread;
 typedef struct Port Port;
 typedef struct Msg Msg;
 typedef struct Entry Entry;
+typedef struct File File;
+typedef struct Sock Sock;
+typedef struct Note Note;
+typedef struct Kq Kq;
+typedef struct Link Link;
+typedef struct Job Job;
 
 struct Port {
     u32 kind, refs, srights, sorights, qlimit, count, seqno, make_count;
@@ -30,9 +36,15 @@ struct Port {
     Task *receiver;
     u32 name;
     Msg *head, *tail;
-    Port *set, *members, *set_next;
+    Link *sets, *members;
+    Note *notes;
     Port *no_senders;
     Entry *requests;
+};
+
+struct Link {
+    Port *port, *set;
+    Link *port_next, *set_next;
 };
 
 struct Entry {
@@ -43,25 +55,66 @@ struct Entry {
     Task *task;
 };
 
+typedef struct {
+    u64 handler, tramp;
+    u32 mask, flags;
+} Action;
+
+typedef struct {
+    File *f;
+    bool cloexec;
+} Fd;
+
+typedef struct {
+    u32 plain[2][8], coop[8], nthreads, nactive, creating;
+    Thread *idle;
+    Kq *kq, *loops, *ready, *ready_tail;
+    bool open, manager;
+} Pool;
+
+enum { TASK_LIVE, TASK_ZOMBIE, TASK_GONE };
+
 struct Task {
-    Task *next;
-    Port *self, *bootstrap, *special[16];
-    u32 pid, ppid, winpid, hash[256], cap, free;
+    Task *next, *parent;
+    Port *self, *special[16];
+    u32 pid, pgid, sid, winpid, state, status, hash[256], cap, free;
     Entry *names;
     Thread *threads;
     Port *registered[3];
-    u64 dyld_info;
+    u64 dyld_info, start;
     u64 exc_ports[16][2];
-    char path[1024];
+    Action act[33];
+    u32 sigpend, umask;
+    bool dying, stopped, traced, client, watched;
+    Fd *fds;
+    u32 nfds;
+    HANDLE log;
+    Thread *controller;
+    Note *notes;
+    Pool pool;
+    u32 control;
+    u8 *args;
+    u32 args_size;
+    u64 cpu_time, child_time;
+    char path[1024], cwd[1024];
 };
 
+enum { WORK_NONE, WORK_PLAIN, WORK_EVENTS, WORK_LOOP, WORK_EXIT };
+
 struct Thread {
-    Thread *next, *chan_next;
+    Thread *next, *chan_next, *idle_next;
     Task *task;
     const void *chan;
     Port *self, *reply, *special[8];
-    u64 key, tid, pthread, queue;
-    u32 wake, signals;
+    u64 tid, pthread, queue, stack;
+    u32 sigmask, sigpend, port, wintid, slot;
+    bool interrupted, active, used;
+    u8 work;
+    u32 work_flags, saved_mask;
+    bool saved_mask_set;
+    u64 alt_sp, alt_size, cpu;
+    Kq *loop;
+    char name[64];
 };
 
 typedef struct {
@@ -82,30 +135,55 @@ struct Msg {
     u8 body[];
 };
 
+typedef struct Host {
+    struct Host *next;
+    u32 winpid;
+    Job *job;
+    Thread *thread;
+} Host;
+
 typedef struct {
     u64 magic, used, committed;
     void *free[40];
     Thread *chan[CHANNELS];
     Task *tasks;
+    Task *init;
+    Host *idle;
+    u32 nidle, server, polls, hosts_starting;
+    bool stopping;
     Port *host, *host_priv, *clock[2], *launchd;
-    u32 next_pid, boots;
-    u64 next_tid, lock_waiters;
+    u32 next_pid;
+    u64 next_tid, slots[THREADS / 64];
+    Sock *names;
+    struct Lock **locks;
     alignas(64) volatile u32 lock;
 } Kernel;
 
 #define K ((Kernel *)KERNEL_BASE)
 extern Task *task;
 extern thread_local Thread *self;
+void thread_addrs(u64 start, u64 worker, u32 size, u32 tsd);
+void thread_addrs_get(u64 *start, u64 *worker, u32 *size, u32 *tsd);
 
-void kernel_init(const char *path);
+void kernel_open(void);
+Task *task_new(Task *parent);
+void task_cleanup(Task *t, u32 status);
+Task *task_find(u32 pid);
+Thread *thread_alloc(Task *t);
+void thread_drop(Thread *t);
+void interrupt(Thread *t);
+void names_free(Task *t);
 void lock(void);
 void unlock(void);
+bool lock_held(void);
+void unlock_if_held(void);
 void *kalloc(u64 size);
 void kfree(void *p, u64 size);
 i32 sleep_on(const void *chan, u64 deadline);
-void wake_all(const void *chan);
+bool wake_all(const void *chan);
+bool wake_thread(Thread *t, const void *chan);
 bool wake_one(const void *chan);
-Thread *thread_new(void);
+Thread *thread_new(Task *t);
 void thread_end(void);
 
 Port *port_new(u32 kind, u64 object);
@@ -128,16 +206,84 @@ typedef struct {
 u32 mach_msg(MsgArgs *a);
 u32 mach_msg2(const u64 *x);
 Msg *msg_new(u32 size, u32 ndesc);
+u32 msg_bytes(const Port *p, u64 opts);
+u32 msg_take(const MsgArgs *a, Port *p, u32 *aux);
 Msg *mig_call(Port *p, Msg *req);
 Msg *launchd_call(Msg *m);
 u32 give_carried(Task *t, Port *p, u8 carried);
 void msg_post(Port *p, Msg *m);
 void msg_free(Msg *m);
 void port_join(Port *p, Port *set);
+void port_leave(Port *p, Port *set);
+void leave_sets(Port *p);
+Port *port_ready(Port *p);
 i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous);
 Port *request_no_senders(Port *p, Port *to);
 void run(Cpu *c);
 void dump(const Cpu *c);
+void watch_crashes(void);
+void guest_trap(Cpu *c, u64 at);
 const char *call_name(u32 n);
-int run_program(const wchar_t *dir, int argc, char **argv);
+void stop_main(const wchar_t *dir);
+void list_main(const wchar_t *dir);
+void guest_main(const wchar_t *dir);
+void server_main(const wchar_t *dir);
+int client_main(const wchar_t *dir, int argc, char **argv);
 void symbol(u64 at, char *out, size_t cap);
+
+struct Note {
+    Note *next, *peer, *active_next;
+    Kq *kq;
+    void *obj;
+    u64 ident, udata, ext[4];
+    i64 data, saved;
+    u32 fflags, hits, xflags;
+    i32 qos;
+    i16 filter;
+    u16 flags;
+    bool active, queued, off;
+    u64 deadline, period;
+};
+
+enum { KQ_FILE, KQ_POOL, KQ_LOOP };
+struct Kq {
+    u32 refs, kind;
+    Task *task;
+    Note *notes, *head, *tail, *watchers;
+    Kq *next, *ready_next;
+    u64 id;
+    Thread *servicer, *owner;
+    u32 qos, ntimers;
+    bool requested, listed, overcommit;
+};
+
+typedef struct Chunk {
+    struct Chunk *next;
+    u32 at, len, cap, nfiles;
+    File **files;
+    struct Sock *from;
+    u8 data[];
+} Chunk;
+
+enum { SOCK_PIPE, SOCK_STREAM, SOCK_DGRAM, SOCK_TTY };
+struct Sock {
+    u32 type, refs, users, queued, limit, pid;
+    bool closed, shut_read, shut_write, listening;
+    i32 error;
+    Sock *peer, *name_next, *pending, *pending_next;
+    u32 npending, backlog;
+    Chunk *head, *tail;
+    Note *notes;
+    u64 ino;
+    char name[108];
+};
+
+void notes_fire(Note *list, u32 hint);
+void poll_wake(void);
+void note_detach_all(Note **list);
+void pool_kick(Task *t);
+void pool_exit(Thread *t);
+void signal_task(Task *t, u32 sig, Thread *to);
+bool signal_due(const Thread *t);
+void signal_deliver(Cpu *c);
+void sync_forget(Task *t);

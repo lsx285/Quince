@@ -38,7 +38,10 @@ typedef struct {
     u64 entry, sp, text, dyld;
 } Image;
 
-void load_process(const char *path, char **argv, char **envp, Image *out);
+i32 load_process(const char *path, char **argv, char **envp, Image *out);
+void load_shared(void);
+void vm_export(HANDLE to, Region **out, u32 *n, u32 *size);
+void vm_adopt(const Region *v, u32 n, HANDLE from);
 void cache_prepare(const wchar_t *dir);
 
 typedef struct {

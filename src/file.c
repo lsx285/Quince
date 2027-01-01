@@ -11,75 +11,154 @@ NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *
 
 enum { INFO_BASIC = 4, INFO_POSITION = 14, INFO_EOF = 20, INFO_ID_FULL_DIR = 38, INFO_DISPOSITION_EX = 64, INFO_RENAME_EX = 65, INFO_LX_STAT = 70, DIR_BUF = 65536, DEVICE = 0x1000005 };
 
-static struct {
-    File *f;
-    bool cloexec;
-} fds[FDS];
-static SRWLOCK table = SRWLOCK_INIT;
-static u32 mask = 022;
-char cwd[1024];
+static thread_local File *held[16];
+static thread_local u32 nheld;
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
 
-File *file_get(i32 fd) { return fd >= 0 && fd < FDS ? fds[fd].f : nullptr; }
-
-static File *file_new(HANDLE h, u32 kind, u32 flags, const char *path)
+File *file_get(i32 fd)
 {
-    size_t n = strlen(path) + 1;
-    File *f = calloc(1, sizeof *f + n);
-    f->h = h;
-    f->kind = kind;
-    f->flags = flags;
-    memcpy(f->path, path, n);
+    if (fd < 0) return nullptr;
+    lock();
+    File *f = fd < task->nfds ? task->fds[fd].f : nullptr;
+    if (f) f->refs++;
+    unlock();
+    if (f) held[nheld++] = f;
     return f;
 }
 
 static void file_put(File *f)
 {
-    if (_InterlockedDecrement(&f->refs)) return;
-    if (f->h) NtClose(f->h);
-    if (f->at) NtClose(f->at);
-    free(f->dir);
-    free(f);
+    lock();
+    HANDLE h = f->h, at = f->at;
+    bool last = f->refs == 1;
+    file_drop(f);
+    unlock();
+    if (last && h) NtClose(h);
+    if (last && at) NtClose(at);
+}
+
+void files_release(void)
+{
+    while (nheld) file_put(held[--nheld]);
+}
+
+File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj)
+{
+    u32 n = (u32)strlen(path) + 1, size = sizeof(File) + n;
+    lock();
+    File *f = kalloc(size);
+    unlock();
+    f->h = h;
+    f->kind = kind;
+    f->flags = flags;
+    f->size = size;
+    f->obj = obj;
+    memcpy(f->path, path, n);
+    return f;
+}
+
+static HANDLE server(void)
+{
+    static HANDLE h;
+    static u32 pid;
+    if (pid != K->server) {
+        h = OpenProcess(PROCESS_DUP_HANDLE, FALSE, K->server);
+        if (!h) die("cannot open the server process (%lu)", GetLastError());
+        pid = K->server;
+    }
+    return h;
+}
+
+void file_drop(File *f)
+{
+    if (--f->refs) return;
+    if (f->away && f->h) DuplicateHandle(server(), f->h, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    if (f->kind == F_KQUEUE) kq_close(f->obj);
+    else if (f->obj) sock_close(f->obj);
+    if (f->dir) kfree(f->dir, DIR_BUF);
+    kfree(f, f->size);
+}
+
+static File *file_move(File *f, bool away)
+{
+    lock();
+    File *n = kalloc(f->size);
+    memcpy(n, f, f->size);
+    n->refs = 1;
+    n->at = nullptr;
+    n->dir = nullptr;
+    n->dir_pos = n->dir_len = 0;
+    n->away = away;
+    if (f->obj) {
+        if (f->kind == F_KQUEUE) ((Kq *)f->obj)->refs++;
+        else ((Sock *)f->obj)->users++;
+    }
+    unlock();
+    HANDLE me = GetCurrentProcess();
+    if (f->h && !(away ? DuplicateHandle(me, f->h, server(), &n->h, 0, FALSE, DUPLICATE_SAME_ACCESS)
+                       : DuplicateHandle(server(), f->h, me, &n->h, 0, FALSE, DUPLICATE_SAME_ACCESS)))
+        die("cannot pass %s between processes (%lu)", f->path, GetLastError());
+    return n;
+}
+
+File *file_export(File *f) { return file_move(f, true); }
+
+File *file_import(File *f)
+{
+    File *n = file_move(f, false);
+    n->refs = 0;
+    return n;
+}
+
+static void grow(u32 need)
+{
+    u32 n = task->nfds;
+    if (need < n) return;
+    while (n <= need) n *= 2;
+    Fd *v = kalloc(n * sizeof *v);
+    memcpy(v, task->fds, task->nfds * sizeof *v);
+    kfree(task->fds, task->nfds * sizeof *v);
+    task->fds = v;
+    task->nfds = n;
 }
 
 i32 fd_add(File *f, bool cloexec, i32 from)
 {
-    AcquireSRWLockExclusive(&table);
+    lock();
     i32 fd = from;
-    while (fd < FDS && fds[fd].f) fd++;
+    while (fd < task->nfds && task->fds[fd].f) fd++;
     if (fd < FDS) {
-        _InterlockedIncrement(&f->refs);
-        fds[fd].f = f;
-        fds[fd].cloexec = cloexec;
+        grow((u32)fd);
+        f->refs++;
+        task->fds[fd] = (Fd){f, cloexec};
     }
-    ReleaseSRWLockExclusive(&table);
+    unlock();
     return fd < FDS ? fd : -1;
 }
 
-static i32 fd_close(i32 fd)
+i32 fd_put(i32 fd, File *f, bool cloexec)
 {
-    AcquireSRWLockExclusive(&table);
-    File *f = file_get(fd);
-    if (f) fds[fd].f = nullptr;
-    ReleaseSRWLockExclusive(&table);
+    lock();
+    grow((u32)fd);
+    File *old = task->fds[fd].f;
+    f->refs++;
+    task->fds[fd] = (Fd){f, cloexec};
+    unlock();
+    if (old) file_put(old);
+    return fd;
+}
+
+i32 fd_close(i32 fd)
+{
+    lock();
+    File *f = fd >= 0 && fd < task->nfds ? task->fds[fd].f : nullptr;
+    if (f) task->fds[fd].f = nullptr;
+    unlock();
     if (!f) return EBADF;
     file_put(f);
     return 0;
-}
-
-void files_init(void)
-{
-    static const DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    SetConsoleOutputCP(CP_UTF8);
-    for (u32 i = 0; i < 3; i++) {
-        HANDLE h = GetStdHandle(ids[i]), d = nullptr;
-        if (h) DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS);
-        DWORD type = d ? GetFileType(d) : FILE_TYPE_UNKNOWN, mode;
-        u32 kind = type == FILE_TYPE_PIPE ? F_PIPE : type == FILE_TYPE_DISK ? F_FILE : type == FILE_TYPE_CHAR && GetConsoleMode(d, &mode) ? F_TTY : F_NULL;
-        fd_add(file_new(d, kind, i ? 1 : 0, kind == F_TTY ? "dev/ttys000" : "dev/null"), false, (i32)i);
-    }
 }
 
 i32 path_at(i32 dir, const char *path, bool follow, char *real)
@@ -87,7 +166,7 @@ i32 path_at(i32 dir, const char *path, bool follow, char *real)
     char full[4096];
     if (*path == '/') return vfs_real(path, follow, real, 1024);
     if (!*path) return ENOENT;
-    const char *base = cwd;
+    const char *base = task->cwd;
     if (dir != AT_FDCWD) {
         File *f = file_get(dir);
         if (!f) return EBADF;
@@ -144,7 +223,7 @@ static void device_stat(u32 kind, Stat *s)
     else if (kind < countof(rdev)) s->rdev = rdev[kind];
 }
 
-static i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
+i32 stat_path(i32 dir, const char *path, bool follow, Stat *s)
 {
     char real[1024];
     i32 err = path_at(dir, path, follow, real);
@@ -189,7 +268,7 @@ static void put_stat(const Stat *s, u64 to)
     memcpy((void *)to, &o, sizeof o);
 }
 
-static Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
+Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
 {
     char real[1024];
     i32 err = path_at(dir, path, !(flags & (O_NOFOLLOW | O_SYMLINK)), real);
@@ -203,16 +282,16 @@ static Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
     if (kind == F_TTY) {
         HANDLE h = CreateFileW(acc ? L"CONOUT$" : L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return fail(ENXIO);
-        f = file_new(h, F_TTY, flags, real);
+        f = file_new(h, F_TTY, flags, real, nullptr);
     } else if (kind != ~0u) {
-        f = file_new(nullptr, kind, flags, real);
+        f = file_new(nullptr, kind, flags, real, nullptr);
     } else {
         ACCESS_MASK access = FILE_READ_ATTRIBUTES | FILE_READ_EA;
         if (!(flags & O_EVTONLY)) access |= acc == 1 ? 0 : GENERIC_READ;
         if (acc) access |= (flags & O_APPEND ? FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES : GENERIC_WRITE) | DELETE;
         u32 disp = flags & O_CREAT ? flags & O_EXCL ? FILE_CREATE : FILE_OPEN_IF : FILE_OPEN;
         u32 opts = FILE_OPEN_REPARSE_POINT | (flags & O_CREAT ? FILE_NON_DIRECTORY_FILE : 0) | (flags & O_DIRECTORY ? FILE_DIRECTORY_FILE : 0);
-        HANDLE h = vfs_open_real(real, access, disp, opts, S_REG | (mode & 07777 & ~mask), &err);
+        HANDLE h = vfs_open_real(real, access, disp, opts, S_REG | (mode & 07777 & ~task->umask), &err);
         if (!h && err == EACCES && !acc) h = vfs_open_real(real, FILE_GENERIC_READ, disp, opts, 0, &err);
         if (!h) return fail(err);
         if (flags & O_CREAT) vfs_forget(real);
@@ -227,7 +306,7 @@ static Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
             NTSTATUS st = NtSetInformationFile(h, &io, &zero, 8, INFO_EOF);
             if (st < 0) return NtClose(h), fail(nt_errno(st));
         }
-        f = file_new(h, type == S_DIR ? F_DIR : type == S_LNK ? F_LINK : F_FILE, flags & ~(O_CREAT | O_TRUNC | O_EXCL), real);
+        f = file_new(h, type == S_DIR ? F_DIR : type == S_LNK ? F_LINK : F_FILE, flags & ~(O_CREAT | O_TRUNC | O_EXCL), real, nullptr);
     }
     i32 fd = fd_add(f, flags & O_CLOEXEC, 0);
     return fd < 0 ? fail(EMFILE) : ok((u64)fd);
@@ -249,12 +328,7 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
     case F_DIR: return fail(EISDIR);
     }
     vm_touch(buf, n);
-    DWORD done = 0;
-    if (f->kind != F_FILE) {
-        BOOL r = write ? WriteFile(f->h, buf, (DWORD)n, &done, nullptr) : ReadFile(f->h, buf, (DWORD)n, &done, nullptr);
-        if (r || GetLastError() == ERROR_HANDLE_EOF || (!write && GetLastError() == ERROR_BROKEN_PIPE)) return ok(done);
-        return fail(write ? EPIPE : EIO);
-    }
+    if (f->kind != F_FILE) return write ? sock_write(f, buf, n, 0) : sock_read(f, buf, n, 0);
     HANDLE h = f->h;
     LARGE_INTEGER off, *po = nullptr;
     HANDLE ev = nullptr;
@@ -326,7 +400,11 @@ static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
     File *f = file_get(fd);
     if (!f) return fail(EBADF);
     if (f->kind != F_DIR) return fail(ENOTDIR);
-    if (!f->dir) f->dir = malloc(DIR_BUF);
+    if (!f->dir) {
+        lock();
+        f->dir = kalloc(DIR_BUF);
+        unlock();
+    }
     u64 limit = size >= 1024 ? size - 4 : size, n = 0;
     if (base) *base = f->cookie;
     while (!f->dir_end) {
@@ -411,7 +489,7 @@ static Ret make_dir(i32 dir, const char *path, u32 mode)
     char real[1024];
     i32 err = path_at(dir, path, true, real);
     if (err) return fail(err);
-    HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE, S_DIR | (mode & 07777 & ~mask), &err);
+    HANDLE h = vfs_open_real(real, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE, S_DIR | (mode & 07777 & ~task->umask), &err);
     if (!h) return fail(err);
     NtClose(h);
     vfs_forget(real);
@@ -522,8 +600,8 @@ static Ret control(i32 fd, u32 cmd, u64 arg)
         i32 n = fd_add(f, cmd == 67, (i32)arg);
         return n < 0 ? fail(EMFILE) : ok((u64)n);
     }
-    case 1: return ok(fds[fd].cloexec);
-    case 2: fds[fd].cloexec = arg & 1; return ok(0);
+    case 1: return ok(task->fds[fd].cloexec);
+    case 2: task->fds[fd].cloexec = arg & 1; return ok(0);
     case 3: return ok(f->flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
     case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((u32)arg & (O_NONBLOCK | O_APPEND)); return ok(0);
     case 7: *(u16 *)(arg + 20) = 2; return ok(0);
@@ -681,26 +759,21 @@ static Ret dup_to(i32 from, i32 to)
 {
     File *f = file_get(from);
     if (!f || to < 0 || to >= FDS) return fail(EBADF);
-    if (from == to) return ok((u64)to);
-    AcquireSRWLockExclusive(&table);
-    File *old = fds[to].f;
-    _InterlockedIncrement(&f->refs);
-    fds[to].f = f;
-    fds[to].cloexec = false;
-    ReleaseSRWLockExclusive(&table);
-    if (old) file_put(old);
+    if (from != to) fd_put(to, f, false);
     return ok((u64)to);
 }
 
 static Ret make_pipe(void)
 {
-    HANDLE r, w;
-    if (!CreatePipe(&r, &w, nullptr, 65536)) return fail(EMFILE);
-    i32 a = fd_add(file_new(r, F_PIPE, 0, ""), false, 0), b = fd_add(file_new(w, F_PIPE, 1, ""), false, 0);
-    return (Ret){.v0 = (u64)a, .v1 = (u64)b};
+    lock();
+    Sock *r = sock_new(SOCK_PIPE), *w = sock_new(SOCK_PIPE);
+    sock_pair(r, w);
+    unlock();
+    i32 a = fd_add(file_new(nullptr, F_PIPE, 0, "", r), false, 0), b = fd_add(file_new(nullptr, F_PIPE, 1, "", w), false, 0);
+    return b < 0 ? fail(EMFILE) : (Ret){.v0 = (u64)a, .v1 = (u64)b};
 }
 
-static Ret change_dir(const char *path)
+Ret change_dir(const char *path)
 {
     char real[1024];
     Stat s;
@@ -708,7 +781,7 @@ static Ret change_dir(const char *path)
     if (err) return fail(err);
     if ((s.mode & S_FMT) != S_DIR) return fail(ENOTDIR);
     path_at(AT_FDCWD, path, true, real);
-    strcpy(cwd, real);
+    strcpy(task->cwd, real);
     return ok(0);
 }
 
@@ -766,7 +839,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 137: return remove_path(AT_FDCWD, p0, true);
     case 472: return remove_path(fd, p1, a[2] & 0x80);
     case 12: return change_dir(p0);
-    case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(cwd, f->path); return ok(0);
+    case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(task->cwd, f->path); return ok(0);
     case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & 0x20), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);
@@ -781,7 +854,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 474: return make_link(p0, (i32)a[1], (const char *)a[2]);
     case 58: return read_link(AT_FDCWD, p0, (char *)a[1], a[2]);
     case 473: return read_link(fd, p1, (char *)a[2], a[3]);
-    case 60: mode = mask; mask = (u32)a[0] & 0777; return ok(mode);
+    case 60: mode = task->umask; task->umask = (u32)a[0] & 0777; return ok(mode);
     case 92: case 406: return control(fd, (u32)a[1], a[2]);
     case 95: case 408: case 187: return file_get(fd) ? ok(0) : fail(EBADF);
     case 131: return ok(0);

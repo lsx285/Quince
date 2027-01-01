@@ -1,9 +1,6 @@
-#include "guest.h"
 #include "kern.h"
 #include "errno.h"
 
-u64 arg_lo, arg_hi;
-u32 arg_count;
 u64 cache_base;
 char exec_path[1024];
 
@@ -13,17 +10,17 @@ typedef struct {
     u64 base, entry, top, size;
 } Loaded;
 
-static bool load_macho(const char *path, u64 at, Loaded *out)
+static i32 load_macho(const char *path, u64 at, Loaded *out)
 {
     i32 err;
     HANDLE f = vfs_open(path, GENERIC_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0, &err);
-    if (!f) return false;
+    if (!f) return err;
     LARGE_INTEGER size;
     GetFileSizeEx(f, &size);
     HANDLE sec = CreateFileMappingW(f, nullptr, PAGE_WRITECOPY, 0, 0, nullptr);
     const u8 *m = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : nullptr;
     CloseHandle(f);
-    if (!m) return false;
+    if (!m) return ENOEXEC;
     u64 off = 0;
     if (be32(m) == FAT_MAGIC) {
         u32 n = be32(m + 4), best = 0;
@@ -32,10 +29,10 @@ static bool load_macho(const char *path, u64 at, Loaded *out)
             u32 sub = be32(a + 4) & 0xFFFFFF;
             if (be32(a) == CPU_ARM64 && sub <= 2 && sub + 1 > best) best = sub + 1, off = be32(a + 8);
         }
-        if (!best) return false;
+        if (!best) return 86;
     }
     const u8 *h = m + off;
-    if (rd32(h) != MH_MAGIC_64 || rd32(h + 4) != CPU_ARM64) return false;
+    if (rd32(h) != MH_MAGIC_64 || rd32(h + 4) != CPU_ARM64) return 86;
     u32 ncmds = rd32(h + 16);
     u64 lo = ~0ull, hi = 0;
     const u8 *c = h + 32;
@@ -45,7 +42,7 @@ static bool load_macho(const char *path, u64 at, Loaded *out)
         hi = max(hi, page_up(rd64(c + 24) + rd64(c + 32)));
     }
     u64 base = vm_map(at ? at : lo, hi - lo, 0, at || lo >= ARENA_LO ? VM_FIXED : 0, nullptr, 0, 0, 0);
-    if (!base) return false;
+    if (!base) return ENOMEM;
     u64 slide = base - lo;
     *out = (Loaded){base, 0, base + hi - lo, hi - lo};
     c = h + 32;
@@ -56,8 +53,8 @@ static bool load_macho(const char *path, u64 at, Loaded *out)
             u32 prot = rd32(c + 60);
             if (!vs) continue;
             u64 fp = min(page_up(fs), vs);
-            if (fp && !vm_map(va, fp, prot, VM_FIXED | VM_OVERWRITE, sec, off + fo, off + fo + fs, 0)) return false;
-            if (vs > fp && !vm_map(va + fp, vs - fp, prot, VM_FIXED | VM_OVERWRITE, nullptr, 0, 0, 0)) return false;
+            if (fp && !vm_map(va, fp, prot, VM_FIXED | VM_OVERWRITE, sec, off + fo, off + fo + fs, 0)) return ENOMEM;
+            if (vs > fp && !vm_map(va + fp, vs - fp, prot, VM_FIXED | VM_OVERWRITE, nullptr, 0, 0, 0)) return ENOMEM;
             if (fs & (PAGE - 1) && prot & PROT_W) {
                 u64 end = min(page_up(va + fs), va + vs);
                 memset((void *)(va + fs), 0, end - va - fs);
@@ -67,7 +64,7 @@ static bool load_macho(const char *path, u64 at, Loaded *out)
         }
     }
     UnmapViewOfFile(m);
-    return true;
+    return 0;
 }
 
 static void rebase_page(u8 *page, u32 start, u64 value_add)
@@ -216,19 +213,28 @@ static u64 file_id(const char *path)
     return (u64)bi.nFileIndexHigh << 32 | bi.nFileIndexLow;
 }
 
-void load_process(const char *path, char **argv, char **envp, Image *out)
+static Loaded dyld;
+
+void load_shared(void)
 {
-    Loaded app, dyld;
-    strncpy(exec_path, path, sizeof exec_path - 1);
-    if (!load_macho(path, 0, &app)) die("cannot load %s", path);
     each_cache(map_cache_file, nullptr);
-    if (!load_macho("/usr/lib/dyld", 0, &dyld)) die("cannot load dyld");
+    if (load_macho("/usr/lib/dyld", 0, &dyld)) die("cannot load dyld");
     fill_commpage(COMMPAGE);
     fill_commpage(COMMPAGE - 0x8000);
+}
+
+i32 load_process(const char *path, char **argv, char **envp, Image *out)
+{
+    Loaded app;
+    i32 err = load_macho(path, 0, &app);
+    if (err) return err;
     u64 size = 8 << 20, stack = vm_map(ARENA_HI - (64 << 20), size, PROT_R | PROT_W, 0, nullptr, 0, 0, 30), sp = stack + size;
     char buf[1100];
-    u64 argp[1024], envs[1024], apple[32], r[6];
+    u64 apple[32], r[6];
     u32 ac = 0, ec = 0, pc = 0;
+    while (argv[ac]) ac++;
+    while (envp[ec]) ec++;
+    u64 *argp = malloc((ac + 1) * 8ull), *envs = malloc((ec + 1) * 8ull);
     for (u32 i = 0; i < 6; i++) _rdrand64_step(&r[i]);
 #define APPLE(...) (snprintf(buf, sizeof buf, __VA_ARGS__), apple[pc++] = push_str(&sp, buf))
     APPLE("executable_path=%s", path);
@@ -243,14 +249,17 @@ void load_process(const char *path, char **argv, char **envp, Image *out)
     APPLE("executable_boothash=%016llx%016llx%08x", r[5], r[4], (u32)r[1]);
     APPLE("security_config=0x0");
     APPLE("th_port=0x203");
-    arg_hi = sp;
-    while (argv[ac]) ac++;
-    while (envp[ec]) ec++;
+    u64 top = sp;
     for (u32 i = ec; i--;) envs[i] = push_str(&sp, envp[i]);
     for (u32 i = ac; i--;) argp[i] = push_str(&sp, argv[i]);
-    arg_lo = sp;
-    arg_count = ac;
-    task->dyld_info = 0;
+    u64 head = (strlen(path) + 8) & ~7ull, n = top - sp;
+    lock();
+    task->args_size = (u32)(4 + head + n);
+    task->args = kalloc(task->args_size);
+    memcpy(task->args, &ac, 4);
+    strcpy((char *)task->args + 4, path);
+    memcpy(task->args + 4 + head, (void *)sp, n);
+    unlock();
     sp = (sp & ~15ull) - 16;
     sp -= ((u64)ac + ec + pc + 5) * 8;
     sp &= ~15ull;
@@ -260,5 +269,8 @@ void load_process(const char *path, char **argv, char **envp, Image *out)
     memcpy(w, argp, ac * 8), w += ac, *w++ = 0;
     memcpy(w, envs, ec * 8), w += ec, *w++ = 0;
     memcpy(w, apple, pc * 8), w += pc, *w++ = 0;
+    free(argp);
+    free(envs);
     *out = (Image){dyld.entry, sp, app.base, dyld.base};
+    return 0;
 }

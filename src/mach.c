@@ -134,7 +134,7 @@ static u32 port_status(Call *c, Task *t)
         put32(c, 1);
         put32(c, p->qlimit);
     } else if (flavor == 2) {
-        u32 w[10] = {p->set != nullptr, p->seqno, p->make_count, p->qlimit, p->count, p->sorights, p->srights != 0, 0, p->no_senders != nullptr, 0};
+        u32 w[10] = {p->sets != nullptr, p->seqno, p->make_count, p->qlimit, p->count, p->sorights, p->srights != 0, 0, p->no_senders != nullptr, 0};
         put32(c, 10);
         put(c, w, 40);
     } else {
@@ -172,7 +172,8 @@ static u32 port_call(Call *c, Task *t, u32 id)
     case 3212: {
         Entry *set = entry_of(t, arg32(c, 4));
         if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;
-        port_join(e->port, set ? set->port : nullptr);
+        leave_sets(e->port);
+        if (set) port_join(e->port, set->port);
         return 0;
     }
     case 3213: {
@@ -246,6 +247,7 @@ static u32 task_call(Call *c, Task *t, u32 id)
         return 0;
     case 3410:
         if (a >= countof(t->special)) return KERN_INVALID_ARGUMENT;
+        if (t->special[a]) drop_right(t->special[a], MOVE_SEND);
         t->special[a] = c->m->desc[0].port;
         c->m->desc[0].port = nullptr;
         return 0;
@@ -437,8 +439,10 @@ static u32 semaphore_wait(u32 name, u64 deadline)
     Port *p = e->port;
     port_ref(p);
     u32 err = 0;
-    while (!p->dead && !p->object && !err)
-        if (sleep_on(p, deadline) == ETIMEDOUT) err = KERN_OPERATION_TIMED_OUT;
+    while (!p->dead && !p->object && !err) {
+        i32 r = sleep_on(p, deadline);
+        if (r) err = r == EINTR ? KERN_ABORTED : KERN_OPERATION_TIMED_OUT;
+    }
     if (p->dead) err = KERN_TERMINATED;
     else if (p->object) p->object--, err = 0;
     port_unref(p);
@@ -479,12 +483,13 @@ static u32 locked_trap(u32 n, const u64 *a)
     case 20: case 22: {
         Entry *set = entry_of(task, (u32)a[2]);
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
-        port_join(e->port, set ? set->port : nullptr);
+        if (n == 20) leave_sets(e->port);
+        if (set) port_join(e->port, set->port);
         return 0;
     }
     case 23:
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
-        port_join(e->port, nullptr);
+        port_leave(e->port, entry_of(task, (u32)a[2]) ? entry_of(task, (u32)a[2])->port : nullptr);
         return 0;
     case 21: {
         Port *p;
@@ -515,7 +520,7 @@ static u32 locked_trap(u32 n, const u64 *a)
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         Port *p = e->port;
         u32 *out = (u32 *)a[3], *count = (u32 *)a[4];
-        u32 w[10] = {p->set != nullptr, p->seqno, p->make_count, p->qlimit, p->count, p->sorights, p->srights != 0, 0, p->no_senders != nullptr, 0};
+        u32 w[10] = {p->sets != nullptr, p->seqno, p->make_count, p->qlimit, p->count, p->sorights, p->srights != 0, 0, p->no_senders != nullptr, 0};
         if (a[2] == 1) out[0] = p->qlimit, *count = 1;
         else if (a[2] == 2) memcpy(out, w, 40), *count = 10;
         else return KERN_INVALID_ARGUMENT;
