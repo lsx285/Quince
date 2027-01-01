@@ -8,7 +8,7 @@ typedef struct {
     uint64_t v[32][2];
 } Regs;
 
-enum { PER_PATTERN = 600, MEM_SIZE = 1024, MEM_BASE = 512 };
+enum { PER_PATTERN = 600, MEM_SIZE = 4096, MEM_BASE = 2048 };
 
 static uint64_t rng;
 
