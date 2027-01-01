@@ -94,3 +94,17 @@ Cycles per step.
 | vmovaps + vfmadd213sd + vmovaps | 3.99 | 3.99 |
 
 Clearing costs a multiple of its own latency because it breaks the fast FP-to-FP forwarding, so the translator proves the lane is clear instead of clearing it.
+
+## Instructions iOS runs most (`bench/hot.c`)
+
+Counted while booting the iOS 27.3 simulator: these were the instructions most often left to the interpreter (1.27 billion in one boot). Nanoseconds per loop, best of 6, two alternating runs of each build.
+
+| loop | before | after |
+|------|-------:|------:|
+| ldxr/stxr | 20.3 | 14.9 |
+| casp | 15.3 | 11.4 |
+| cntvct | 18.9 | 8.4 |
+| fcvtl/fcvtn | 50.6 | 2.0 |
+| sqrdmulh/sqxtun/uqadd | 40.7 | 1.5 |
+
+The clock is now `rdtsc` scaled by the rate CPUID reports: 56 cycles a read, against 97 for `QueryPerformanceCounter`.

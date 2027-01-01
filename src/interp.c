@@ -332,7 +332,7 @@ static bool mem_exclusive(Cpu *c, u32 i)
     }
     bool ok = c->ex_addr == a;
     if (ok) {
-        if (!o1) ok = cas(a, sz, c->ex_val[0], zr(c, rt)) == c->ex_val[0];
+        if (!o1) ok = cas(a, sz, c->ex_val[0], zr(c, rt)) == (c->ex_val[0] & ~0ull >> (64 - (8 << sz)));
         else if (sz == 2) ok = cas(a, 3, c->ex_val[0], (u32)zr(c, rt) | zr(c, t2) << 32) == c->ex_val[0];
         else ok = _InterlockedCompareExchange128((i64 *)AT(a), (i64)zr(c, t2), (i64)zr(c, rt), (i64 *)c->ex_val);
     }

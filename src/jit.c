@@ -5,7 +5,7 @@ static const i8 vmap[32] = {[0] = 4, 5, 6, 7, 8, 9, 10, 11, [16] = 12, 13, 14, 1
 static const u8 cond_bits[8] = {FZ, FC, FN, FV, FC | FZ, FN | FV, FN | FV | FZ, 0};
 
 enum { F_SAVED, F_SUB, F_LOGIC, F_FLOAT, F_SWAPPED };
-enum { K_ABS1, K_ABS1S, K_SIGN1, K_SIGN1S, K_ABS_D, K_ABS_S, K_SIGN_D, K_SIGN_S, K_LOW_D, K_HIGH_U, K_BOTH_U, K_HIGH_S, K_BOTH_S, K_LOW_F, K_HIGH_F, K_BOTH_F, K_ONES, K_SIXTEEN, K_LOW8, K_LOW16, K_LOW32, K_NIBBLE, K_COUNT, K_REV64, K_REV32, K_REV16, K_REV64H, K_REV32H, K_TABLE, K_BITS, K_SHL, K_SHR = K_SHL + 8, K_SAR = K_SHR + 8 };
+enum { K_ABS1, K_ABS1S, K_SIGN1, K_SIGN1S, K_ABS_D, K_ABS_S, K_SIGN_D, K_SIGN_S, K_LOW_D, K_HIGH_U, K_BOTH_U, K_HIGH_S, K_BOTH_S, K_LOW_F, K_HIGH_F, K_BOTH_F, K_ONES, K_SIXTEEN, K_LOW8, K_LOW16, K_LOW32, K_NIBBLE, K_COUNT, K_REV64, K_REV32, K_REV16, K_REV64H, K_REV32H, K_TABLE, K_BITS, K_HALF_D, K_HALF_S, K_SHL, K_SHR = K_SHL + 8, K_SAR = K_SHR + 8 };
 _Static_assert(K_SAR + 8 <= countof(((Cpu *)0)->k));
 
 typedef struct {
@@ -1189,6 +1189,18 @@ static bool fp_misc(u32 i, bool scalar)
     case 24: case 25: case 56: case 57: case 89: case 121:
         v_imm(8 + dbl + 2 * scalar, 0, 0, R(a), key == 24 ? 8 : key == 25 ? 9 : key == 56 ? 10 : key == 57 ? 11 : 4);
         break;
+    case 88:
+        v_op(1, 1, 0xDB, 2, a, ST(k[dbl ? K_SIGN_D : K_SIGN_S]));
+        v_op(1, 1, 0xEB, 2, 2, ST(k[dbl ? K_HALF_D : K_HALF_S]));
+        v_op(pp, 1, 0x58, 0, 2, R(a));
+        v_imm(8 + dbl + 2 * scalar, 0, 0, R(0), 11);
+        break;
+    case 123:
+        if (dbl) return false;
+        v_zero(0);
+        v_op(0, 1, 0x5F, 0, a, R(0));
+        v_op(2, 1, 0x5B, 0, 0, R(0));
+        break;
     case 29: case 93: v_from_int(0, vm(rn), dbl, key == 93); break;
     case 59:
         if (scalar) return false;
@@ -1203,14 +1215,15 @@ static bool fp_misc(u32 i, bool scalar)
         }
         break;
     case 23:
-        if (!dbl || scalar) return false;
+        if (scalar) return false;
         if (q) v_shift(0x73, 3, 0, a, 8), a = 0;
-        v_op(0, 1, 0x5A, 0, 0, R(a));
+        v_op(!dbl, 2 - dbl, dbl ? 0x5A : 0x13, 0, 0, R(a));
         vfin(rd, 0);
         return true;
     case 22:
-        if (!dbl || scalar) return false;
-        v_op(1, 1, 0x5A, 0, 0, R(a));
+        if (scalar) return false;
+        if (dbl) v_op(1, 1, 0x5A, 0, 0, R(a));
+        else v_imm(0x1D, a, 0, R(0), 4);
         if (q) v_op(1, 1, 0x6C, 0, vr(rd, 1), R(0));
         vfin(rd, 0);
         if (!q) zero_d |= BIT32(rd);
@@ -1219,6 +1232,15 @@ static bool fp_misc(u32 i, bool scalar)
     }
     fp_done(rd, 0, scalar, dbl, q);
     return true;
+}
+
+static void round_product(u32 d, u32 a, M b)
+{
+    v_op(1, 2, 0x0B, 0, a, b);
+    v_ones(3);
+    v_shift(0x71, 6, 3, 3, 15);
+    v_op(1, 1, 0x75, 3, 0, R(3));
+    v_op(1, 1, 0xEF, d, 0, R(3));
 }
 
 static bool by_element(u32 i, bool scalar)
@@ -1247,6 +1269,12 @@ static bool by_element(u32 i, bool scalar)
         v_mul_long(u, sz, rn, R(0), q);
         if (op != 10) v_sized(op == 2 ? o_add : o_sub, sz + 1, 0, vr(rd, 1), R(0));
         vfin(rd, 0);
+        return true;
+    }
+    if (op == 13 && !u && sz == 1) {
+        v_dup(sz, 0, rm, at);
+        round_product(t, vr(rn, 1), R(0));
+        vfin_q(rd, t, q);
         return true;
     }
     if (op != (u ? 0 : 8) && op != (u ? 4 : 8)) return false;
@@ -1490,11 +1518,62 @@ static void fin_zx(u32 sz, u32 rd)
     fin(rd, t);
 }
 
+static void swap_pair(u32 rs, u32 rn, u32 rt)
+{
+    M m = untag(rn, AT(gs(rn, RCX, true), 0));
+    mov(true, RAX, m);
+    vex(1, 1, true, 0, 0x6E, 0, 0, R(RBX));
+    vex(1, 1, true, 0, 0x6E, 1, 0, R(RSI));
+    mov(true, RAX, gm(rs, RAX));
+    mov(true, RDX, gm(rs + 1, RDX));
+    if (rt) mov(true, RSI, R(m.base));
+    else if (m.base == RCX) ins(0, true, 0x87, RCX, R(RSI));
+    else mov(true, RCX, R(RSI)), mov(true, RSI, R(m.base));
+    if (rt) mov(true, RCX, gm(rt + 1, RCX)), mov(true, RBX, gm(rt, RBX));
+    clobber();
+    e8(0xF0);
+    ins(0, true, 0x0FC7, 1, AT(RSI, 0));
+    vex(1, 1, true, 0, 0x7E, 0, 0, R(RBX));
+    vex(1, 1, true, 0, 0x7E, 1, 0, R(RSI));
+    fin(rs, RAX);
+    fin(rs + 1, RDX);
+}
+
+static void load_exclusive(u32 sz, u32 rn, u32 rt)
+{
+    static const u32 wide[4] = {0x0FB6, 0x0FB7, 0x8B, 0x8B};
+    u32 b = gs(rn, RCX, true);
+    store(true, ST(ex_addr), b);
+    ins(0, sz == 3, wide[sz], RAX, untag(rn, AT(b, 0)));
+    store(true, ST(ex_val), RAX);
+    fin(rt, RAX);
+}
+
+static void store_exclusive(u32 sz, u32 rs, u32 rn, u32 rt)
+{
+    u32 b = gs(rn, RCX, true);
+    alu(CMP, true, b, ST(ex_addr));
+    u8 *lost = short_jcc(CC_NE);
+    mov(true, RAX, ST(ex_val));
+    u32 v = g(rt, RDX, true);
+    locked(sz, 0x0FB1, v, untag(rn, AT(b, 0)));
+    land8(lost);
+    store_i(true, ST(ex_addr), -1);
+    setcc(CC_NE, RAX);
+    fin_zx(0, rs);
+}
+
 static bool exclusive(u32 i)
 {
     u32 sz = i >> 30, rs = i >> 16 & 31, rn = i >> 5 & 31, rt = i & 31;
     bool o2 = i >> 23 & 1, l = i >> 22 & 1, o1 = i >> 21 & 1;
-    if (!o2) return false;
+    if (!o2) {
+        if (o1 && sz != 1) return false;
+        if (o1) swap_pair(rs, rn, rt);
+        else if (l) load_exclusive(sz, rn, rt);
+        else store_exclusive(sz, rs, rn, rt);
+        return true;
+    }
     M m = untag(rn, AT(gs(rn, RCX, true), 0));
     if (o1) {
         mov(true, RAX, gm(rs, RAX));
@@ -1710,7 +1789,23 @@ static bool fp_scalar(u32 i)
             v_zero(0);
             vex(pf, 1, w, 0, 0x2A, 0, 0, s);
             vfin_s(rd, 0, dbl, true);
-        } else if (k == 3 && dbl) {
+        } else if (k == 3 && !dbl) {
+            mov(true, RAX, gm(rn, RAX));
+            v_zero(0);
+            test(true, RAX, R(RAX));
+            u8 *big = short_jcc(CC_S);
+            vex(pf, 1, true, 0, 0x2A, 0, 0, R(RAX));
+            u8 *done = short_jmp();
+            land8(big);
+            mov(true, RDX, R(RAX));
+            shift_i(SHR, true, RAX, 1);
+            alu_i(AND, false, R(RDX), 1);
+            alu(OR, true, RAX, R(RDX));
+            vex(pf, 1, true, 0, 0x2A, 0, 0, R(RAX));
+            v_op(pf, 1, 0x58, 0, 0, R(0));
+            land8(done);
+            vfin_s(rd, 0, dbl, true);
+        } else if (k == 3) {
             vex(1, 1, true, 0, 0x6E, 1, 0, gm(rn, RAX));
             v_from_int(0, R(1), true, true);
             vfin_s(rd, 0, true, false);
@@ -1733,6 +1828,12 @@ static bool fp_scalar(u32 i)
         } else {
             return false;
         }
+        return true;
+    }
+    if ((i & 0xFFFFFC00) == 0x1EE24000) {
+        v_keep(1, 0, vr(rn, 1));
+        v_op(1, 2, 0x13, 0, 0, R(0));
+        vfin_s(rd, 0, false, true);
         return true;
     }
     if (w || dbl > 1) return false;
@@ -1826,6 +1927,14 @@ static bool fp_scalar(u32 i)
         vfin_s(rd, 0, !dbl, true);
         return true;
     }
+    case 7:
+        if (dbl) return false;
+        a = vr(rn, 1);
+        if (!is_clean(rn, false)) v_imm(0x21, 1, a, R(a), 14), a = 1;
+        v_imm(0x1D, a, 0, R(0), 4);
+        vfin_s(rd, 0, false, true);
+        return true;
+    case 12: return fp_misc(0x2E218800 | dbl << 22 | rn << 5 | rd, true);
     case 8: case 9: case 10: case 11: case 14: case 15: {
         static const u8 round[] = {8, 10, 9, 11, 0, 0, 4, 4};
         v_zero(0);
@@ -1896,6 +2005,27 @@ static bool three_same(u32 i)
     M b = vm(rm);
     bool ok;
     switch (op | u << 5) {
+    case 1: case 5: case 33: case 37:
+        if (sz == 2 && op == 1 && !u) {
+            v_op(1, 1, 0xFE, 0, a, b);
+            v_op(1, 1, 0xEF, 2, 0, R(a));
+            v_op(1, 1, 0xEF, 3, 0, b);
+            v_op(1, 1, 0xDB, 2, 2, R(3));
+            v_shift(0x72, 4, 3, 0, 31);
+            v_op(1, 1, 0xEF, 3, 3, ST(k[K_SIGN_S]));
+            vex(1, 3, false, 0, 0x4A, t, 0, R(3)), e8(2 << 4);
+            ok = true;
+            break;
+        }
+        if (sz > 1) return false;
+        v_op(1, 1, (op == 1 ? 0xDC : 0xD8) + (u ? 0 : 0x10) + sz, t, a, b);
+        ok = true;
+        break;
+    case 54:
+        if (sz != 1) return false;
+        round_product(t, a, b);
+        ok = true;
+        break;
     case 34:
         if (sz > 1) return false;
         v_op(1, 1, sz ? 0xE3 : 0xE0, t, a, b);
@@ -2097,7 +2227,14 @@ static bool shift_imm(u32 i)
         return true;
     }
     case 10:
-        if (u) return false;
+        if (u && left) {
+            u32 d = vr(rd, 1), hole = (8u << lg) - left;
+            if (!lg) v_gf(2, d, K_SHL + hole), v_gf(2, 2, K_SHR + hole - 1), v_gf(0, vr(rn, 1), K_SHL + left);
+            else v_shift(by[lg], 6, 2, d, hole), v_shift(by[lg], 2, 2, 2, hole), v_shift(by[lg], 6, 0, vr(rn, 1), left);
+            v_op(1, 1, 0xEB, t, 0, R(2));
+            vfin_q(rd, t, q);
+            return true;
+        }
         if (!lg) v_gf(t, vr(rn, 1), K_SHL + left);
         else v_shift(by[lg], 6, t, vr(rn, 1), left);
         vfin_q(rd, t, q);
@@ -2188,6 +2325,21 @@ static bool two_misc(u32 i)
         if (sz == 3) return false;
         v_op(1, 2, o_abs[sz].op, t, 0, vm(rn));
         break;
+    case 20: case 50: case 52:
+        if (sz > 1) return false;
+        a = vr(rn, 1);
+        if (op == 52) {
+            v_ones(3);
+            v_shift(0x71 + sz, 2, 3, 3, 8u << sz);
+            v_sized(o_umin, sz + 1, 0, a, R(3));
+            a = 0;
+        }
+        v_zero(2);
+        v_op(1, sz && op != 20 ? 2 : 1, op == 20 ? sz ? 0x6B : 0x63 : sz ? 0x2B : 0x67, 0, a, R(2));
+        if (q) v_op(1, 1, 0x6C, 0, vr(rd, 1), R(0));
+        vfin(rd, 0);
+        if (!q) zero_d |= BIT32(rd);
+        return true;
     case 18:
         if (sz == 3) return false;
         narrow(sz, rd, vr(rn, 0), q);
@@ -2400,7 +2552,8 @@ static bool system_op(u32 i)
     if ((i & 0xFFFFF000) == 0xD5033000) {
         u32 op = i >> 5 & 7;
         if (op == 6) return true;
-        if (op != 4 && op != 5) return false;
+        if (op == 2) store_i(true, ST(ex_addr), -1);
+        if (op != 4 && op != 5) return op == 2;
         if ((i >> 8 & 3) == 3 || !(i >> 8 & 3)) {
             clobber();
             e8(0xF0);
@@ -2409,6 +2562,16 @@ static bool system_op(u32 i)
         return true;
     }
     u32 reg = i >> 5 & 0x7FFF;
+    if ((i & 0xFFF00000) == 0xD5300000 && (reg == 0x5F02 || reg == 0x5F06) && rt != 31) {
+        u32 t = dst(rt);
+        e8(0x0F), e8(0x31);
+        rorx(true, RDX, R(RDX), 32);
+        lea(true, RDX, ATX(RDX, RAX, 0, 0));
+        imm(RCX, clock_scale);
+        vex(3, 2, true, 0, 0xF6, t, RCX, R(RCX));
+        fin(rt, t);
+        return true;
+    }
     if ((i & 0xFFF00000) == 0xD5300000 && (reg == 0x5E82 || reg == 0x5E83)) {
         u32 t = dst(rt);
         mov(true, t, reg == 0x5E82 ? ST(tpidr) : ST(tpidrro));
@@ -2751,6 +2914,7 @@ void jit_constants(Cpu *c)
         [K_REV32H] = {.d = {0x0504070601000302, 0x0D0C0F0E09080B0A}},
         [K_TABLE] = {.d = {0x7070707070707070, 0x7070707070707070}},
         [K_BITS] = {.d = {0x8040201008040201, 0x8040201008040201}},
+        [K_HALF_D] = {.d = {0x3FDFFFFFFFFFFFFF, 0x3FDFFFFFFFFFFFFF}}, [K_HALF_S] = {.s = {0x3EFFFFFF, 0x3EFFFFFF, 0x3EFFFFFF, 0x3EFFFFFF}},
     };
     memcpy(c->k, k, sizeof k);
     for (u32 n = 0; n < 8; n++)

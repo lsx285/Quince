@@ -10,12 +10,18 @@ static wchar_t prefix[32];
 
 enum { MAGIC = 0x51434E31, CHUNK = 1 << 20 };
 
-u64 mach_time(void)
+u64 clock_scale;
+
+static void clock_open(void)
 {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return (u64)t.QuadPart * 100;
+    i32 r[4];
+    __cpuidex(r, 0x15, 0);
+    if (!r[0] || !r[1] || !r[2]) die("the processor does not report its clock rate");
+    u64 rest;
+    __asm__("divq %2" : "=a"(clock_scale), "=d"(rest) : "r"((u64)r[1] * r[2]), "a"(0ull), "d"((u64)r[0] * 1000000000) : "cc");
 }
+
+u64 mach_time(void) { return __umulh(__rdtsc(), clock_scale); }
 
 static bool owner_gone(u32 tid)
 {
@@ -245,6 +251,7 @@ void kernel_open(void)
 {
     wchar_t name[64], dir[MAX_PATH];
     vfs_root(dir);
+    clock_open();
     u32 h = 2166136261;
     for (wchar_t *p = dir; *p; p++) h = (h ^ towlower(*p)) * 16777619;
     swprintf(name, countof(name), L"Local\\Quince-%08x", h);

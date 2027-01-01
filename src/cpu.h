@@ -37,6 +37,7 @@ enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };
 u32 cpu_step(Cpu *c);
 bool simd_step(Cpu *c, u32 i);
 u64 bitmask_imm(u32 n, u32 immr, u32 imms, u32 width);
+extern u64 clock_scale;
 u64 mach_time(void);
 u64 boot_time(void);
 

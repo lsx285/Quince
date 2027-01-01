@@ -1,6 +1,7 @@
 #include "gen.h"
 #include "../src/jit.h"
 
+u64 clock_scale;
 u64 mach_time(void) { return 0; }
 void jit_flush(u64 from, u64 to) { (void)from, (void)to; }
 bool jit_tagged(u64 pc) { return pc & 8; }
@@ -91,6 +92,7 @@ static u32 compare(const Cpu *a, const Cpu *b, const u8 *ma, const u8 *mb, bool 
         if (!same(&a->v[k], &b->v[k], loose) && ++bad && say) printf(" v%u=%016llx%016llx want %016llx%016llx", k, a->v[k].d[1], a->v[k].d[0], b->v[k].d[1], b->v[k].d[0]);
     }
     if (a->nzcv != b->nzcv && ++bad && say) printf(" nzcv=%x want %x", a->nzcv, b->nzcv);
+    if (a->ex_addr != b->ex_addr && ++bad && say) printf(" exclusive %llx want %llx", a->ex_addr, b->ex_addr);
     if (memcmp(ma, mb, MEM_SIZE) && ++bad && say) printf(" memory");
     return bad;
 }
@@ -131,10 +133,13 @@ static u32 value(void)
 
 static u32 memory_insn(void)
 {
-    static const u32 forms[] = {0x38000000, 0x38000400, 0x38000C00, 0x38200800, 0x39000000, 0x28800000, 0x29000000, 0x29800000, 0x3C000000, 0x3C000400, 0x3C200800, 0x3D000000, 0x2C800000, 0x2D000000, 0x2D800000, 0x18000000, 0x1C000000, 0x38200000, 0x38208000, 0x08A07C00, 0x08DFFC00, 0x089FFC00};
+    static const u32 forms[] = {0x38000000, 0x38000400, 0x38000C00, 0x38200800, 0x39000000, 0x28800000, 0x29000000, 0x29800000, 0x3C000000, 0x3C000400, 0x3C200800, 0x3D000000, 0x2C800000, 0x2D000000, 0x2D800000, 0x18000000, 0x1C000000, 0x38200000, 0x38208000, 0x08A07C00, 0x08DFFC00, 0x089FFC00, 0x085F7C00, 0x08007C00, 0x48207C00, 0xD5033F5F};
     for (;;) {
         u32 f = forms[rnd() % countof(forms)], r = (u32)rnd(), i = f | (r & 0xC0400000) | pointer() << 5 | value();
         bool pair = (f & 0x3A000000) == 0x28000000, v = f >> 26 & 1;
+        if (f == 0xD5033F5F) return f;
+        if (f == 0x48207C00) return f | pointer() << 5 | (4 + 6 * (r & 3)) << 16 | (r >> 8 & 15) << 1 | (r & 0x408000);
+        if (f == 0x085F7C00 || f == 0x08007C00) return f | (r & 0xC0008000) | pointer() << 5 | value() | (f == 0x08007C00 ? value() : 31) << 16;
         if (pair) i |= value() << 10 | (r & 0x3F8000);
         else if (f == 0x38200800 || f == 0x3C200800) i |= 26 << 16 | (r & 0x800000) | 3 << 13 | (r & 0x1000);
         else if (f == 0x39000000 || f == 0x3D000000) i |= (r & 0x3FC00) | (r & 0x800000);
