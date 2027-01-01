@@ -89,6 +89,17 @@ static HANDLE event_of(const Thread *t)
     return *h;
 }
 
+HANDLE frame_event(void)
+{
+    static HANDLE h;
+    if (!h) {
+        wchar_t name[64];
+        swprintf(name, countof(name), L"%ls-frame", prefix);
+        if (!(h = CreateEventW(nullptr, FALSE, FALSE, name))) die("cannot create an event (%lu)", GetLastError());
+    }
+    return h;
+}
+
 static void release(Thread *t) { SetEvent(event_of(t)); }
 
 void interrupt(Thread *t)

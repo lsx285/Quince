@@ -177,7 +177,7 @@ typedef struct {
     Sock *names;
     struct Lock **locks;
     struct Surface *surfaces;
-    u32 surface_id;
+    u32 surface_id, shown, dirty[4];
     alignas(64) volatile u32 lock;
 } Kernel;
 
@@ -212,6 +212,14 @@ void remote_end(Task *t);
 typedef struct Memory Memory;
 void memory_free(Memory *m);
 void surface_close(Port *p);
+typedef struct {
+    u32 width, height, row, left, top, right, bottom;
+    const u8 *pixels;
+} Shown;
+void surface_present(const Msg *m);
+bool surface_shown(Shown *out);
+HANDLE frame_event(void);
+void show_main(const wchar_t *dir);
 void surface_unport(Port *p);
 u32 iokit_trap(const u64 *a);
 void iterator_free(Port *p);

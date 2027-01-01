@@ -6,7 +6,7 @@ enum {
     SEND_INVALID_DATA = 0x10000002, SEND_INVALID_DEST, SEND_TIMED_OUT, SEND_INTERRUPTED = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY, SEND_INVALID_RIGHT,
     SEND_INVALID_MEMORY = 0x1000000C, SEND_INVALID_TYPE = 0x1000000F,
     RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT, RCV_TOO_LARGE, RCV_PORT_DIED = 0x10004009, RCV_INTERRUPTED = 0x10004005,
-    COMPLEX = 0x80000000, HEADER = 24,
+    COMPLEX = 0x80000000, HEADER = 24, PRESENT = 11,
 };
 #define MSG_VECTOR (1ull << 32)
 
@@ -193,6 +193,7 @@ static u32 send(const MsgArgs *a)
         msg_post(to, r);
         return 0;
     }
+    if (m->id == PRESENT && m->ndesc == 1 && m->desc[0].port && m->desc[0].port->kind == PORT_SURFACE) surface_present(m);
     while (p->count >= p->qlimit && m->remote_type != MOVE_ONCE && !p->dead) {
         bool timed = a->opts & SEND_TIMEOUT;
         i32 r = timed && !a->timeout ? ETIMEDOUT : sleep_on(&p->qlimit, timed ? a->deadline : FOREVER);

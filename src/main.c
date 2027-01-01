@@ -57,6 +57,12 @@ static int cmd_ps(wchar_t **a)
     return 0;
 }
 
+static int cmd_show(wchar_t **a)
+{
+    show_main(a[0]);
+    return 0;
+}
+
 static int cmd_stop(wchar_t **a)
 {
     stop_main(a[0]);
@@ -76,6 +82,7 @@ static const struct {
     {L"undmg", 2, cmd_undmg, "undmg <image.dmg> <image>"},
     {L"prepare", 1, cmd_prepare, "prepare <root>"},
     {L"ps", 1, cmd_ps, "ps <root>"},
+    {L"show", 1, cmd_show, "show <root>"},
     {L"stop", 1, cmd_stop, "stop <root>"},
     {L"serve", 1, cmd_serve},
     {L"guest", 1, cmd_guest},

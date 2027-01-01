@@ -524,3 +524,49 @@ u32 iokit_trap(const u64 *a)
     tracef("[%u] IOSurface trap %llu %llx %llx %llx\n", task->pid, a[1], a[2], a[3], a[4]);
     return UNSUPPORTED;
 }
+
+void surface_present(const Msg *m)
+{
+    u32 w[26];
+    if (m->size < 24 + sizeof w) return;
+    memcpy(w, m->body, sizeof w);
+    const Surface *s = (const Surface *)m->desc[0].port->object;
+    if (w[5] != 0xE0FACE01 || !s) return;
+    u32 *d = K->dirty;
+    bool fresh = d[2] <= d[0];
+    d[0] = fresh ? w[22] : min(d[0], w[22]);
+    d[1] = fresh ? w[23] : min(d[1], w[23]);
+    d[2] = fresh ? w[22] + w[24] : max(d[2], w[22] + w[24]);
+    d[3] = fresh ? w[23] + w[25] : max(d[3], w[23] + w[25]);
+    K->shown = s->id;
+    SetEvent(frame_event());
+}
+
+bool surface_shown(Shown *out)
+{
+    static struct {
+        u32 id;
+        const u8 *at;
+    } views[16], *v;
+    lock();
+    const Surface *s = K->shown ? surface_of(K->shown) : nullptr;
+    HANDLE h;
+    if (s && (v = &views[s->id % countof(views)])->id != s->id) {
+        if (v->at) UnmapViewOfFile(v->at);
+        *v = (typeof(*v)){};
+        if (DuplicateHandle(server(), s->pixels->section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            v->at = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(h);
+        }
+        if (v->at) v->id = s->id;
+    }
+    bool ok = s && v->at;
+    if (ok) {
+        u64 f[5];
+        memcpy(f, s->info + 0x20, sizeof f);
+        *out = (Shown){(u32)f[1], (u32)f[2], (u32)f[3], K->dirty[0], K->dirty[1], K->dirty[2], K->dirty[3], v->at + s->pixels->off + f[4]};
+        memset(K->dirty, 0, sizeof K->dirty);
+    }
+    unlock();
+    return ok;
+}
