@@ -130,3 +130,27 @@ bool host_symlink(HostRoot *r, const char *path, size_t len, const char *target,
     if (st < 0) fprintf(stderr, "symlink %.*s: %08lx\n", (int)len, path, st);
     return st >= 0;
 }
+
+NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG);
+
+bool host_link(HostRoot *r, const char *path, const char *target)
+{
+    HANDLE h = nt_create(r, target, strlen(target), FILE_WRITE_ATTRIBUTES, S_REG | 0644, 0, FILE_OPEN, FILE_NON_DIRECTORY_FILE);
+    if (!h) return false;
+    struct {
+        ULONG replace;
+        HANDLE root;
+        ULONG len;
+        wchar_t name[2048];
+    } i = {1, r->dir};
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    NTSTATUS st = STATUS_OBJECT_NAME_INVALID;
+    if (encode_path(path, strlen(path), i.name, countof(i.name), &name)) {
+        i.len = name.Length;
+        st = NtSetInformationFile(h, &io, &i, sizeof i, 11);
+    }
+    NtClose(h);
+    if (st < 0) fprintf(stderr, "link %s: %08lx\n", path, st);
+    return st >= 0;
+}

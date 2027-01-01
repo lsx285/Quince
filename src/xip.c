@@ -132,6 +132,18 @@ static u32 chunk_at(Xip *x, u32 hint, u64 off)
     return hint;
 }
 
+typedef struct {
+    u64 id;
+    char *name;
+} Linked;
+
+static Linked *linked(Linked *table, u64 id)
+{
+    u64 i = id * 0x9E3779B97F4A7C15 >> 44;
+    while (table[i].name && table[i].id != id) i = (i + 1) & 0xFFFFF;
+    return &table[i];
+}
+
 void unxip(const wchar_t *archive, const wchar_t *out)
 {
     View p = xar_member(map_file(archive), "Content");
@@ -154,6 +166,11 @@ void unxip(const wchar_t *archive, const wchar_t *out)
     CloseHandle(CreateThread(nullptr, 0, feeder, &x, 0, nullptr));
 
     Cursor c = {&x};
+    Linked *seen = calloc(1 << 20, sizeof *seen);
+    struct {
+        char *name, *target;
+    } *links = nullptr;
+    u32 nlinks = 0, link_cap = 0;
     u64 at = 0, files = 0, bytes = 0, tick = GetTickCount64();
     for (;;) {
         need(&c, at + 76);
@@ -172,6 +189,17 @@ void unxip(const wchar_t *archive, const wchar_t *out)
             if (!host_symlink(x.root, name, nlen - 1, (const char *)x.base + body, size)) InterlockedIncrement(&x.failed);
             break;
         case S_REG: {
+            if (octal(h + 36, 6) > 1) {
+                u64 id = octal(h + 6, 12);
+                Linked *l = linked(seen, id);
+                if (l->name) {
+                    if (nlinks == link_cap) links = realloc(links, (link_cap = link_cap ? link_cap * 2 : 1024) * sizeof *links);
+                    links[nlinks].name = _strdup(name);
+                    links[nlinks++].target = l->name;
+                    break;
+                }
+                *l = (Linked){id, _strdup(name)};
+            }
             FileJob *j = malloc(sizeof *j);
             u32 first = chunk_at(&x, c.done, at), last = chunk_at(&x, first, body + size - 1);
             *j = (FileJob){&x, name, nlen - 1, mode, x.base + body, size, first, last};
@@ -192,6 +220,8 @@ void unxip(const wchar_t *archive, const wchar_t *out)
         }
     }
     if (InterlockedDecrement(&x.pending)) WaitForSingleObject(x.idle, INFINITE);
-    printf("%llu entries, %llu MB, %ld failed\n", files, bytes >> 20, x.failed);
+    for (u32 i = 0; i < nlinks; i++)
+        if (!host_link(x.root, links[i].name, links[i].target)) x.failed++;
+    printf("%llu entries, %u links, %llu MB, %ld failed\n", files, nlinks, bytes >> 20, x.failed);
     if (x.failed) exit(1);
 }

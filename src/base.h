@@ -58,6 +58,7 @@ typedef struct HostRoot HostRoot;
 HostRoot *host_root(const wchar_t *dir);
 bool host_mkdir(HostRoot *r, const char *path, size_t len, u32 mode);
 bool host_symlink(HostRoot *r, const char *path, size_t len, const char *target, size_t tlen);
+bool host_link(HostRoot *r, const char *path, const char *target);
 HANDLE host_create(HostRoot *r, const char *path, size_t len, u32 mode, u64 size);
 bool host_write(HANDLE h, const void *data, u64 size, u64 offset);
 

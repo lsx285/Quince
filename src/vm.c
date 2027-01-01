@@ -201,6 +201,7 @@ static bool add(u64 at, u64 size, u32 prot, u32 kind, HANDLE section, u64 off, u
     Region r = {at, at + size, off, section, (u8)prot, PROT_R | PROT_W | PROT_X, (u8)kind, tag};
     carve(at, size);
     if (!back(&r)) {
+        if (trace) tracef("  vm: %llx+%llx kind %u prot %u off %llx failed (%lu)\n", at, size, kind, prot, off, GetLastError());
         u64 ga, ge;
         gap_around(at, &ga, &ge);
         if (ga != at || ge != at + size) VirtualFree((void *)ga, ge - ga, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
@@ -226,9 +227,8 @@ u64 vm_map(u64 at, u64 size, u32 prot, u32 flags, HANDLE section, u64 off, u64 l
         for (u32 i = 1; !at && i < countof(zones); i++) at = find_free(zones[i][0], zones[i][1], size);
     }
     if (at && section) {
-        u64 whole = limit > off ? min(size, page_up(limit - off)) : 0, mapped = limit > off ? min(size, (limit - off + 4095) & ~4095ull) : 0;
+        u64 mapped = limit > off ? min(size, limit - off) : 0, whole = page_down(mapped);
         u32 kind = flags & VM_SHARED ? R_SHARED : R_FILE;
-        if (mapped && whole != mapped) whole = page_down(mapped);
         if (whole && !add(at, whole, prot, kind, section, off, tag)) at = 0;
         if (at && whole < size) {
             if (!add(at + whole, size - whole, PROT_R | PROT_W, R_ANON, nullptr, 0, tag)) at = 0;
