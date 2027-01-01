@@ -943,8 +943,17 @@ static void access(u32 i, M m)
     else if (op == 1 || sz != 3) load_int(sz, op, rt, m);
 }
 
+static M untag(u32 rn, M m)
+{
+    if (rn == 31 || !jit_tagged(pc)) return m;
+    lea(true, RCX, m);
+    alu(AND, true, RCX, ST(address_mask));
+    return AT(RCX, 0);
+}
+
 static void bump(u32 rn, u32 base, i64 off)
 {
+    if (base == RCX) base = gs(rn, RCX, true);
     u32 t = dst_sp(rn);
     lea(true, t, AT(base, off));
     fin_sp(rn, t);
@@ -958,7 +967,8 @@ static bool pair(u32 i)
     u32 lg = v ? op + 2 : op & 2 ? 3 : 2;
     i32 off = (i32)sext(i >> 15 & 127, 7) * (1 << lg), at = mode == 1 ? 0 : off;
     u32 b = gs(rn, RCX, true);
-    M lo = AT(b, at), hi = AT(b, at + (1 << lg));
+    M lo = untag(rn, AT(b, at)), hi = lo;
+    hi.disp += 1 << lg;
     if (v) {
         if (l) v_load(lg, rt, lo), v_load(lg, t2, hi);
         else v_store(lg, rt, lo), v_store(lg, t2, hi);
@@ -998,7 +1008,7 @@ static bool exclusive(u32 i)
     u32 sz = i >> 30, rs = i >> 16 & 31, rn = i >> 5 & 31, rt = i & 31;
     bool o2 = i >> 23 & 1, l = i >> 22 & 1, o1 = i >> 21 & 1;
     if (!o2) return false;
-    M m = AT(gs(rn, RCX, true), 0);
+    M m = untag(rn, AT(gs(rn, RCX, true), 0));
     if (o1) {
         mov(true, RAX, gm(rs, RAX));
         u32 v = g(rt, RDX, true);
@@ -1017,7 +1027,7 @@ static bool atomic(u32 i)
 {
     u32 sz = i >> 30, rs = i >> 16 & 31, op = i >> 12 & 15, rt = i & 31, rn = i >> 5 & 31;
     if (op > 3 && op != 8 && op != 12) return false;
-    M m = AT(gs(rn, RCX, true), 0);
+    M m = untag(rn, AT(gs(rn, RCX, true), 0));
     if (op == 12) {
         load_int(sz, 1, rt, m);
         return true;
@@ -1067,7 +1077,7 @@ static bool mem(u32 i)
     if ((i & 0x3A000000) == 0x28000000) return pair(i);
     u32 lg = i >> 26 & 1 && i >> 23 & 1 ? 4 : sz;
     if ((i & 0x3B000000) == 0x39000000) {
-        access(i, AT(gs(rn, RCX, true), (i >> 10 & 0xFFF) << lg));
+        access(i, untag(rn, AT(gs(rn, RCX, true), (i >> 10 & 0xFFF) << lg)));
         return true;
     }
     if ((i & 0x3B000000) != 0x38000000) return false;
@@ -1076,7 +1086,7 @@ static bool mem(u32 i)
         i64 off = sext(i >> 12 & 511, 9);
         bool same = mode & 1 && !(i >> 26 & 1) && rt == rn && rn != 31;
         if (same) return false;
-        access(i, AT(b, mode == 1 ? 0 : off));
+        access(i, untag(rn, AT(b, mode == 1 ? 0 : off)));
         if (mode & 1) bump(rn, b, off);
         return true;
     }
@@ -1086,7 +1096,7 @@ static bool mem(u32 i)
         else if (opt == 6) ins(0, true, 0x63, RDX, gm(rm, RDX));
         else x = g(rm, RDX, true);
         if (s == 4) lea(true, RDX, ATX(x, x, 0, 0)), x = RDX, s = 3;
-        access(i, ATX(gs(rn, RCX, true), x, s, 0));
+        access(i, untag(rn, ATX(gs(rn, RCX, true), x, s, 0)));
         return true;
     }
     return !(i >> 26 & 1) && !(i >> 10 & 3) && atomic(i);
@@ -1964,6 +1974,7 @@ void jit_constants(Cpu *c)
         [K_BITS] = {.d = {0x8040201008040201, 0x8040201008040201}},
     };
     memcpy(c->k, k, sizeof k);
+    c->address_mask = ~0ull >> 8;
 }
 
 void jit_patch(u8 *from, const u8 *to) { patch32(from, to); }

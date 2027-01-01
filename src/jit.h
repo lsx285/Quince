@@ -35,4 +35,5 @@ u8 *jit_find(u64 pc);
 bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c);
 void jit_flush(u64 from, u64 to);
 void jit_patch(u8 *from, const u8 *to);
+bool jit_tagged(u64 pc);
 void cpu_event(Cpu *c);

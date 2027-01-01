@@ -3,6 +3,7 @@
 
 u64 mach_time(void) { return 0; }
 void jit_flush(u64 from, u64 to) { (void)from, (void)to; }
+bool jit_tagged(u64 pc) { return pc & 8; }
 
 static void *home[5];
 static u32 steps;

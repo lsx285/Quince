@@ -17,6 +17,7 @@ static u32 unit_count, unit_cap, *marks, mark_count, mark_cap;
 static Jump *links;
 static u32 link_count, link_cap;
 static u8 pages[TABLE_END / PAGE / 8];
+static u8 tagged[TABLE_END >> 11];
 static u64 page_lo = ~0ull, page_hi;
 
 static i32 *slot(u64 pc) { return (i32 *)(CODE_BASE + pc); }
@@ -66,6 +67,8 @@ static u8 *install(u64 pc, u64 lo, u64 hi)
     }
     return host;
 }
+
+bool jit_tagged(u64 pc) { return tagged[pc >> 11] >> (pc >> 8 & 7) & 1; }
 
 u8 *jit_find(u64 pc)
 {
@@ -121,8 +124,25 @@ static u8 *on_step(Cpu *c)
     return !c->stop && c->pc == next ? nullptr : resume(c);
 }
 
+static void retranslate(u64 pc)
+{
+    if (pc >= TABLE_END || jit_tagged(pc)) return;
+    AcquireSRWLockExclusive(&lock);
+    tagged[pc >> 11] |= 1 << (pc >> 8 & 7);
+    for (u32 i = 0; i < unit_count; i++) {
+        const Unit *u = &units[i];
+        if (u->pc > pc || u->pc + u->n * 4 <= pc) continue;
+        for (u32 k = 0; k < u->n; k++)
+            if ((u64)(lookup(u->pc + k * 4) - base - u->host) < u->size) *slot(u->pc + k * 4) = 0;
+        for (u32 k = 0; k < link_count; k++)
+            if (links[k].target - u->pc < u->n * 4) jit_patch(links[k].from, links[k].stub);
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
 static u8 *on_retry(Cpu *c)
 {
+    retranslate(c->pc);
     cpu_step(c);
     return resume(c);
 }
@@ -206,7 +226,6 @@ bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c)
     while (k && m[k - 1] >> 3 == m[k] >> 3) k--;
     jit_context(c, x, m[k] & 7);
     c->pc = u->pc + k * 4;
-    if (fault != ~0ull && x->Rcx != CODE_BASE) return false;
     x->Rax = c->pc;
     x->Rip = (u64)thunks[T_RETRY];
     return true;

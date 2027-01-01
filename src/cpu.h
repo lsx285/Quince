@@ -28,7 +28,7 @@ typedef struct Cpu {
     V v[32];
     V k[24];
     void *fn_step, *fn_link, *fn_svc, *host_sp, *host_limit;
-    u64 link, scratch;
+    u64 link, address_mask;
 } Cpu;
 
 enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };

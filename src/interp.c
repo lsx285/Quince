@@ -569,7 +569,7 @@ static bool system_op(Cpu *c, u32 i)
         return false;
     }
     if ((i & 0xFFFFFFE0) == 0xD50B7420) {
-        memset((void *)(zr(c, rt) & ~63ull), 0, 64);
+        memset((void *)(AT(zr(c, rt)) & ~63ull), 0, 64);
         return true;
     }
     if ((i & 0xFFFFFFE0) == 0xD50B7520) {
