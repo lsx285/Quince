@@ -12,7 +12,7 @@ Pure C23, Windows APIs only, no third-party libraries.
 | arm64 to x86-64 JIT, tuned for Arrow Lake | works |
 | XNU system call and Mach IPC layer | enough for the tools below |
 | Apple's `launchd` and core daemons | start, `securityd` still aborts |
-| `clang`, `swiftc`, `sw_vers`, `xcodebuild -version` | work |
+| `clang`, `swiftc`, `sw_vers`, `xcodebuild -showsdks` | work |
 | `xcodebuild` on a project | not yet |
 | iOS Simulator runtime and display | planned |
 | Xcode user interface and previews | planned |
@@ -42,11 +42,14 @@ quince undmg  <image.dmg> <image>
 quince unapfs <image> <dir>
 quince prepare <root>
 quince run <root> <program> [arguments]
+quince sudo <root> <program> [arguments]
 quince ps <root>
 quince stop <root>
 ```
 
 Set `QUINCE_TRACE=1` to log system calls. `quince ps` shows what each thread is waiting in.
+
+Before the first `xcodebuild`, read and accept Apple's Xcode licence with `quince sudo <root> /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -license`. The first run also builds the app database, which takes about half a minute.
 
 You supply your own copies of Apple's software, and Apple's licence terms apply to them. None of it is included here.
 
