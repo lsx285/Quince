@@ -453,6 +453,7 @@ static bool mem(Cpu *c, u32 i)
     if ((i & 0x3A000000) == 0x28000000) {
         u32 op = i >> 30, t2 = i >> 10 & 31, mode = i >> 23 & 3;
         bool v = i >> 26 & 1, l = i >> 22 & 1;
+        if (v && op == 3) return false;
         u32 lg = v ? op + 2 : op & 2 ? 3 : 2;
         i64 off = sext(i >> 15 & 127, 7) * (1 << lg);
         u64 a = c->x[rn] + (mode == 1 ? 0 : off);
