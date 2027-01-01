@@ -78,6 +78,7 @@ static DWORD WINAPI controller(void *arg)
         }
         for (Thread *t = task->threads; t; t = t->next)
             if (t->cpu && !t->chan && signal_due(t)) ((Cpu *)t->cpu)->irq = 1;
+        remote_run();
         u64 next = pool_timers(task);
         sleep_on(&task->control, next);
     }

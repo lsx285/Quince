@@ -299,6 +299,7 @@ Task *task_find(u32 pid)
 void task_cleanup(Task *t, u32 status)
 {
     sync_forget(t);
+    remote_end(t);
     if (t->controller) {
         thread_drop(t->controller);
         t->controller = nullptr;

@@ -194,7 +194,8 @@ static Ret send_files(File *f, const void *buf, u64 n, u32 flags, File **files, 
         }
         u64 part = min(n - done, (u64)ROOM);
         if (p->queued && p->queued + (s->type == SOCK_DGRAM || part <= 512 ? part : 1) > p->limit) {
-            if (f->flags & O_NONBLOCK || flags & MSG_DONTWAIT) err = EAGAIN;
+            if (s->type == SOCK_DGRAM) err = ENOBUFS;
+            else if (f->flags & O_NONBLOCK || flags & MSG_DONTWAIT) err = EAGAIN;
             else err = sleep_on(&p->queued, FOREVER);
             continue;
         }

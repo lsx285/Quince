@@ -251,6 +251,7 @@ i32 load_process(const char *path, char **argv, char **envp, Image *out)
     APPLE("th_port=0x%x", self->port);
     u64 top = sp;
     for (u32 i = ec; i--;) envs[i] = push_str(&sp, envp[i]);
+    if (trace && task->pid > 1) envs[ec++] = push_str(&sp, "OS_ACTIVITY_DT_MODE=YES");
     for (u32 i = ac; i--;) argp[i] = push_str(&sp, argv[i]);
     u64 head = (strlen(path) + 8) & ~7ull, n = top - sp;
     lock();

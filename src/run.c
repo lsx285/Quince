@@ -51,7 +51,7 @@ static void call(Cpu *c)
         return;
     }
     if (!n) n = (i64)a[0], memmove(a, c->x + 1, 56);
-    if (trace) self->number = (i32)n, memcpy(self->call, a, sizeof self->call);
+    self->number = (i32)n, memcpy(self->call, a, sizeof self->call);
     if (n < 0) {
         if (n == -3) {
             c->x[0] = mach_time();

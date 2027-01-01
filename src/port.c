@@ -144,12 +144,24 @@ static void notify(Port *to, u32 id, u32 value)
     msg_post(to, m);
 }
 
+static void give_back(Port *p, Port *to)
+{
+    Msg *m = msg_new(40, 1);
+    m->remote = to;
+    m->remote_type = MOVE_ONCE;
+    m->id = NOTE_DESTROYED;
+    m->desc[0] = (Desc){.port = p, .type = DESC_PORT, .carried = MOVE_RECEIVE};
+    p->receiver = nullptr;
+    p->seqno = p->make_count = 0;
+    msg_post(to, m);
+}
+
 static void check_senders(Port *p)
 {
     if (p->srights || !p->no_senders || p->dead) return;
     Port *to = p->no_senders;
     p->no_senders = nullptr;
-    notify(to, 70, p->make_count);
+    notify(to, NOTE_NO_SENDERS, p->make_count);
 }
 
 void drop_right(Port *p, u8 carried)
@@ -157,12 +169,13 @@ void drop_right(Port *p, u8 carried)
     if (carried == MOVE_SEND) {
         p->srights--;
         check_senders(p);
+        if (!p->srights && !p->dead && (p->kind == PORT_MEMORY || p->kind == PORT_IDENTITY)) port_destroy(p);
     } else if (carried == MOVE_ONCE) {
         p->sorights--;
         if (!p->dead && p->kind == PORT_MSG) {
             port_ref(p);
             p->sorights++;
-            notify(p, 71, 0);
+            notify(p, NOTE_SEND_ONCE, 0);
         }
     } else if (carried == MOVE_RECEIVE) {
         port_destroy(p);
@@ -237,6 +250,18 @@ void msg_post(Port *p, Msg *m)
 
 void port_destroy(Port *p)
 {
+    if (p->destroyed) {
+        Port *to = p->destroyed;
+        p->destroyed = nullptr;
+        leave_sets(p);
+        notes_fire(p->notes, 0);
+        note_detach_all(&p->notes);
+        if (!to->dead) {
+            give_back(p, to);
+            return;
+        }
+        drop_right(to, MOVE_ONCE);
+    }
     p->dead = true;
     p->receiver = nullptr;
     leave_sets(p);
@@ -252,6 +277,7 @@ void port_destroy(Port *p)
     wake_all(p);
     wake_all(&p->qlimit);
     if (p->kind == PORT_FILE && p->object) file_drop((File *)p->object), p->object = 0;
+    if (p->kind == PORT_MEMORY && p->object) memory_free(p);
     if (p->kind == PORT_TIMER && p->object) timer_free((Timer *)p->object), p->object = 0;
     if (p->no_senders) {
         Port *to = p->no_senders;
@@ -264,7 +290,7 @@ void port_destroy(Port *p)
         Port *to = e->dead_name;
         e->dead_name = nullptr;
         e->urefs++;
-        notify(to, 72, name_of(e->task, e));
+        notify(to, NOTE_DEAD_NAME, name_of(e->task, e));
     }
     port_unref(p);
 }
@@ -320,6 +346,7 @@ i32 take_right(Task *t, u32 name, u32 disposition, Port **out, u8 *carried)
         *carried = MOVE_RECEIVE;
         leave_sets(p);
         p->receiver = nullptr;
+        p->seqno = p->make_count = 0;
         if (e->bits & RIGHT_SEND) e->bits = RIGHT_SEND;
         else free_entry(t, e);
         return 0;
@@ -363,7 +390,7 @@ i32 drop_entry(Task *t, u32 name, u32 right, i32 delta)
     return 0;
 }
 
-i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
+static i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
 {
     Entry *e = entry_of(t, name);
     if (!e) return KERN_INVALID_NAME;
@@ -378,7 +405,7 @@ i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
     if (e->bits & RIGHT_DEAD) {
         e->dead_name = nullptr;
         e->urefs++;
-        notify(to, 72, name);
+        notify(to, NOTE_DEAD_NAME, name);
         return 0;
     }
     e->request_next = e->port->requests;
@@ -386,12 +413,18 @@ i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous)
     return 0;
 }
 
-Port *request_no_senders(Port *p, Port *to)
+i32 request_notice(Task *t, u32 name, u32 id, u32 sync, Port *to, Port **previous)
 {
-    Port *old = p->no_senders;
-    p->no_senders = to;
-    check_senders(p);
-    return old;
+    if (id == NOTE_DEAD_NAME || id == NOTE_SEND_POSSIBLE) return request_dead_name(t, name, to, previous);
+    Entry *e = entry_of(t, name);
+    if (!e) return KERN_INVALID_NAME;
+    if (!(e->bits & RIGHT_RECEIVE)) return KERN_INVALID_RIGHT;
+    Port *p = e->port, **slot = id == NOTE_NO_SENDERS ? &p->no_senders : id == NOTE_DESTROYED ? &p->destroyed : nullptr;
+    if (!slot) return KERN_INVALID_VALUE;
+    *previous = *slot;
+    *slot = to;
+    if (id == NOTE_NO_SENDERS && sync <= p->make_count) check_senders(p);
+    return 0;
 }
 
 u32 give_carried(Task *t, Port *p, u8 carried)

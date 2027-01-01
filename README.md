@@ -46,7 +46,7 @@ quince ps <root>
 quince stop <root>
 ```
 
-Set `QUINCE_TRACE=1` to log system calls. `quince ps` then also shows what each thread is waiting in.
+Set `QUINCE_TRACE=1` to log system calls. `quince ps` shows what each thread is waiting in.
 
 You supply your own copies of Apple's software, and Apple's licence terms apply to them. None of it is included here.
 

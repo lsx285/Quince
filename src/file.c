@@ -61,7 +61,7 @@ File *file_new(HANDLE h, u32 kind, u32 flags, const char *path, void *obj)
     return f;
 }
 
-static HANDLE server(void)
+HANDLE server(void)
 {
     static HANDLE h;
     static u32 pid;
@@ -219,7 +219,7 @@ static u32 device_kind(const char *real)
 {
     if (strncmp(real, "dev/", 4)) return ~0u;
     real += 4;
-    if (!strcmp(real, "null")) return F_NULL;
+    if (!strcmp(real, "null") || !strcmp(real, "fsevents")) return F_NULL;
     if (!strcmp(real, "zero")) return F_ZERO;
     if (!strcmp(real, "random") || !strcmp(real, "urandom")) return F_RANDOM;
     if (!strcmp(real, "tty") || !strcmp(real, "ttys000")) return F_TTY;
@@ -665,6 +665,16 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
 {
     File *f = file_get(fd);
     if (!f) return fail(EBADF);
+    if (cmd == 0x80187301 && !strcmp(f->path, "dev/fsevents")) {
+        lock();
+        Sock *s = sock_new(SOCK_DGRAM);
+        unlock();
+        i32 n = fd_add(file_new(nullptr, F_SOCKET, 0, "fsevents", s), false, 0);
+        if (n < 0) return fail(EMFILE);
+        **(i32 **)(arg + 16) = n;
+        return ok(0);
+    }
+    if ((cmd >> 8 & 0xFF) == 's' && !strcmp(f->path, "fsevents")) return ok(0);
     if (f->kind != F_TTY && cmd != 0x8004667E && cmd != 0x20006601 && cmd != 0x20006602) return fail(ENOTTY);
     switch (cmd) {
     case 0x40087468: {
@@ -687,17 +697,26 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
     return fail(ENOTTY);
 }
 
-static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 *tmp)
+static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32 opts, u8 *tmp)
 {
-    u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], type = s->mode & S_FMT;
-    u8 *p = tmp + 4, *refs[2] = {};
+    u32 common = list[1], vol = list[2], dirs = list[3], files = list[4], more = opts & 0x20 ? list[5] : 0, type = s->mode & S_FMT;
+    const char *leaf = strrchr(real, '/'), *volume = "Macintosh HD";
+    char full[1040];
+    snprintf(full, sizeof full, "/%s", real);
+    struct {
+        u8 *at;
+        const char *text;
+    } refs[6];
+    u32 nrefs = 0;
+    u8 *p = tmp + 4;
+#define REF(v) (refs[nrefs].at = p, refs[nrefs++].text = (v), p += 8)
 #define PUT(T, v) do { T x_ = (v); memcpy(p, &x_, sizeof x_); p += sizeof x_; } while (0)
     if (common & 0x80000000) {
-        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, 0};
+        u32 got[5] = {common & 0xBFFFFFFF, vol, type == S_DIR ? dirs : 0, type == S_DIR ? 0 : files, more};
         memcpy(p, got, 20), p += 20;
     }
     if (common & 0x20000000) PUT(u32, 0);
-    if (common & 1) refs[0] = p, p += 8;
+    if (common & 1) REF(*real ? leaf ? leaf + 1 : real : volume);
     if (common & 2) PUT(u32, s->dev);
     if (common & 4) PUT(u64, s->dev | 26ull << 32);
     if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
@@ -722,7 +741,7 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 
     if (common & 0x200000) PUT(u32, 7);
     if (common & 0x2000000) PUT(u64, s->ino);
     if (common & 0x4000000) PUT(u64, 2);
-    if (common & 0x8000000) refs[1] = p, p += 8;
+    if (common & 0x8000000) REF(full);
     if (common & 0x10000000) {
         PUT(i64, s->btime / 1000000000);
         PUT(i64, s->btime % 1000000000);
@@ -730,12 +749,33 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 
     if (common & 0x40000000) PUT(u32, 0);
     if (vol) {
         static const u64 cap[4] = {0x3FFFFF00000000, 0, 0x3FFFFF00000000, 0};
-        if (vol & 1u << 31) vol &= ~(1u << 31);
+        static const u32 sets[10] = {0xFFFFFFFF, 0xFFFFFFFF, 7, 0x3FFF, 0, 0xFFFFFFFF, 0xFFFFFFFF, 7, 0x3FFF, 0};
+        if (vol & 1) PUT(u32, 26);
+        if (vol & 2) PUT(u32, 0x4244);
         if (vol & 4) PUT(u64, 1ull << 40);
         if (vol & 8) PUT(u64, 1ull << 39);
         if (vol & 0x10) PUT(u64, 1ull << 39);
+        if (vol & 0x20) PUT(u64, 4096);
+        if (vol & 0x40) PUT(u64, 4096);
+        if (vol & 0x80) PUT(u32, 1 << 20);
+        if (vol & 0x100) PUT(u32, 1000000);
+        if (vol & 0x200) PUT(u32, 900000);
+        if (vol & 0x400) PUT(u32, 100000);
+        if (vol & 0x800) PUT(u32, ~0u);
+        if (vol & 0x1000) REF("/");
+        if (vol & 0x2000) REF(volume);
+        if (vol & 0x4000) PUT(u32, 0x4800D000);
+        if (vol & 0x8000) REF("/dev/disk1s1");
+        if (vol & 0x10000) PUT(u64, 0);
         if (vol & 0x20000) memcpy(p, cap, 32), p += 32;
-        if (vol & 0x40000) memset(p, 0, 16), p += 16;
+        if (vol & 0x40000) memcpy(p, "QuinceRootVolume", 16), p += 16;
+        if (vol & 0x80000) PUT(u32, 0);
+        if (vol & 0x100000) REF("apfs");
+        if (vol & 0x200000) PUT(u32, 0);
+        if (vol & 0x800000) PUT(u64, 1ull << 39);
+        if (vol & 0x10000000) PUT(u64, 0);
+        if (vol & 0x20000000) PUT(u64, 0);
+        if (vol & 0x40000000) memcpy(p, sets, 40), p += 40;
     }
     if (type == S_DIR) {
         if (dirs & 1) PUT(u32, s->nlink);
@@ -752,15 +792,19 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u8 
         if (files & 0x1000) PUT(u64, 0);
         if (files & 0x2000) PUT(u64, 0);
     }
-    const char *leaf = strrchr(real, '/');
-    char full[1040];
-    snprintf(full, sizeof full, "/%s", real);
-    const char *names[2] = {*real ? leaf ? leaf + 1 : real : "Macintosh HD", full};
-    for (u32 i = 0; i < 2; i++) {
-        if (!refs[i]) continue;
-        u32 n = (u32)strlen(names[i]) + 1, ref[2] = {(u32)(p - refs[i]), n};
-        memcpy(refs[i], ref, 8);
-        memcpy(p, names[i], n);
+    if (more & 4) REF(*real ? real : ".");
+    if (more & 8) PUT(u64, s->alloc);
+    if (more & 0x10) PUT(u64, s->ino);
+    if (more & 0x20) REF(full);
+    if (more & 0x40) PUT(u32, s->dev);
+    if (more & 0x80) PUT(u64, s->dev | 26ull << 32);
+    if (more & 0x100) PUT(u64, s->ino);
+    if (more & 0x200) PUT(u64, 0);
+    if (more & 0x400) PUT(u64, 0);
+    for (u32 i = 0; i < nrefs; i++) {
+        u32 n = (u32)strlen(refs[i].text) + 1, ref[2] = {(u32)(p - refs[i].at), n};
+        memcpy(refs[i].at, ref, 8);
+        memcpy(p, refs[i].text, n);
         memset(p + n, 0, 4);
         p += (n + 3) & ~3u;
     }
@@ -784,7 +828,7 @@ static Ret attributes(i32 dir, const char *path, i32 fd, const u32 *list, u64 bu
     }
     if (err) return fail(err);
     u8 tmp[4096];
-    u32 total = pack_attributes(&s, real, list, tmp);
+    u32 total = pack_attributes(&s, real, list, opts, tmp);
     memcpy(tmp, &total, 4);
     memcpy((void *)buf, tmp, min(size, (u64)total));
     return ok(0);
@@ -796,7 +840,7 @@ static Ret path_limit(u32 what)
     return what && what < countof(v) ? ok(v[what]) : fail(EINVAL);
 }
 
-static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
+static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size, u32 opts)
 {
     File *f = file_get(fd);
     if (!f) return fail(EBADF);
@@ -810,7 +854,7 @@ static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size)
         Stat s;
         u8 tmp[4096];
         if (strcmp(name, ".") && strcmp(name, "..") && !stat_real(real, &s)) {
-            u32 total = pack_attributes(&s, real, list, tmp), full = (total + 7) & ~7u;
+            u32 total = pack_attributes(&s, real, list, opts, tmp), full = (total + 7) & ~7u;
             if (n + full > size) return count ? ok(count) : fail(ERANGE);
             memset(tmp + total, 0, full - total);
             memcpy(tmp, &full, 4);
@@ -983,7 +1027,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 200: return on_path(AT_FDCWD, p0, true, GENERIC_WRITE, truncate_handle, &a[1]);
     case 201: return (f = file_get(fd)) ? truncate_handle(f->h, &a[1]) : fail(EBADF);
     case 220: return attributes(AT_FDCWD, p0, -1, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
-    case 461: return bulk_attributes(fd, (const u32 *)a[1], a[2], a[3]);
+    case 461: return bulk_attributes(fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 191: case 192: return path_limit((u32)a[1]);
     case 228: return attributes(AT_FDCWD, nullptr, fd, (const u32 *)a[1], a[2], a[3], (u32)a[4]);
     case 476: return attributes(fd, p1, -1, (const u32 *)a[2], a[3], a[4], (u32)a[5]);

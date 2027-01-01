@@ -29,6 +29,8 @@ i32 vm_unmap(u64 at, u64 size);
 i32 vm_protect(u64 at, u64 size, u32 prot);
 bool vm_query(u64 at, Region *out);
 void vm_touch(const void *p, u64 size);
+bool vm_zero(u64 at, u64 size);
+HANDLE vm_share(u64 at, u64 size, u64 *off);
 bool vm_fault(u64 at, bool write);
 
 HANDLE vfs_open(const char *path, ACCESS_MASK access, u32 disp, u32 opts, u32 mode, i32 *err);

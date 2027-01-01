@@ -330,7 +330,7 @@ bool vm_fault(u64 at, bool write)
     bool ok = false;
     AcquireSRWLockShared(&lock);
     u32 i = find(at);
-    if (i < count && regions[i].start <= at && regions[i].kind == R_LAZY && regions[i].prot & (write ? PROT_W : PROT_R | PROT_W)) {
+    if (i < count && regions[i].start <= at && regions[i].prot & (write ? PROT_W : PROT_R | PROT_W)) {
         MEMORY_BASIC_INFORMATION m;
         VirtualQuery((void *)at, &m, sizeof m);
         if (m.State == MEM_RESERVE) {
@@ -339,11 +339,52 @@ bool vm_fault(u64 at, bool write)
             e = min(e, (u64)m.BaseAddress + m.RegionSize);
             ok = VirtualAlloc((void *)a, e - a, MEM_COMMIT, win_prot(regions[i].prot, R_LAZY));
         } else {
-            ok = m.State == MEM_COMMIT && m.Protect & (write ? PAGE_READWRITE : PAGE_READWRITE | PAGE_READONLY);
+            ok = m.State == MEM_COMMIT && m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | (write ? 0 : PAGE_READONLY));
         }
     }
     ReleaseSRWLockShared(&lock);
     return ok;
+}
+
+HANDLE vm_share(u64 at, u64 size, u64 *off)
+{
+    u64 e = at + size;
+    HANDLE s = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    u32 i = find(at), n = 0;
+    u64 next = at;
+    for (; i + n < count && next < e && regions[i + n].start <= next; n++) next = regions[i + n].end;
+    if (next < e) goto done;
+    if (n == 1 && regions[i].kind == R_SHARED) {
+        s = regions[i].section;
+        *off = regions[i].off + at - regions[i].start;
+        goto done;
+    }
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, nullptr);
+    u8 *v = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : nullptr;
+    if (!v) die("vm: cannot share %llx+%llx (%lu)", at, size, GetLastError());
+    Region *old = malloc(n * sizeof *old);
+    memcpy(old, regions + i, n * sizeof *old);
+    MEMORY_BASIC_INFORMATION m;
+    for (u64 a = at, to; a < e; a = to) {
+        DWORD was;
+        VirtualQuery((void *)a, &m, sizeof m);
+        to = min(e, (u64)m.BaseAddress + m.RegionSize);
+        if (m.State != MEM_COMMIT) continue;
+        VirtualProtect((void *)a, to - a, PAGE_READONLY, &was);
+        memcpy(v + (a - at), (void *)a, to - a);
+    }
+    UnmapViewOfFile(v);
+    unmap_locked(at, e);
+    for (u32 k = 0; k < n; k++) {
+        u64 a = max(at, old[k].start), to = min(e, old[k].end);
+        if (!add(a, to - a, old[k].prot, R_SHARED, s, a - at, old[k].tag)) die("vm: cannot map shared %llx (%lu)", a, GetLastError());
+    }
+    free(old);
+    *off = 0;
+done:
+    ReleaseSRWLockExclusive(&lock);
+    return s;
 }
 
 void vm_touch(const void *p, u64 size)
@@ -358,6 +399,21 @@ void vm_touch(const void *p, u64 size)
         }
         at = to;
     }
+}
+
+bool vm_zero(u64 at, u64 size)
+{
+    u64 e = at + size;
+    MEMORY_BASIC_INFORMATION m;
+    while (at < e && VirtualQuery((void *)at, &m, sizeof m)) {
+        u64 to = min(e, (u64)m.BaseAddress + m.RegionSize);
+        if (m.State == MEM_COMMIT) {
+            if (!(m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY))) return false;
+            memset((void *)at, 0, to - at);
+        }
+        at = to;
+    }
+    return true;
 }
 
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)

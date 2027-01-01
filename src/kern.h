@@ -9,8 +9,10 @@ enum { NAMES = 64, CHANNELS = 1024, THREADS = 16384 };
 enum {
     RIGHT_SEND = 1 << 16, RIGHT_RECEIVE = 1 << 17, RIGHT_ONCE = 1 << 18, RIGHT_SET = 1 << 19, RIGHT_DEAD = 1 << 20,
     MOVE_RECEIVE = 16, MOVE_SEND, MOVE_ONCE, COPY_SEND, MAKE_SEND, MAKE_ONCE,
+    DESC_PORT = 0, DESC_OOL, DESC_OOL_PORTS, DESC_OOL_VOLATILE, DESC_GUARDED,
+    NOTE_SEND_POSSIBLE = 66, NOTE_DESTROYED = 69, NOTE_NO_SENDERS, NOTE_SEND_ONCE, NOTE_DEAD_NAME,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -30,6 +32,7 @@ typedef struct Kq Kq;
 typedef struct Link Link;
 typedef struct Job Job;
 typedef struct Timer Timer;
+typedef struct Remote Remote;
 
 struct Port {
     u32 kind, refs, srights, sorights, qlimit, count, seqno, make_count;
@@ -40,7 +43,7 @@ struct Port {
     Msg *head, *tail;
     Link *sets, *members;
     Note *notes;
-    Port *no_senders;
+    Port *no_senders, *destroyed;
     Entry *requests;
 };
 
@@ -102,6 +105,7 @@ struct Task {
     Note *notes;
     Pool pool;
     u32 control;
+    Remote *remote;
     Timer *timers;
     u8 *args;
     u32 args_size;
@@ -197,6 +201,10 @@ bool lock_held(void);
 void unlock_if_held(void);
 void *kalloc(u64 size);
 void kfree(void *p, u64 size);
+HANDLE server(void);
+void remote_run(void);
+void remote_end(Task *t);
+void memory_free(Port *p);
 i32 sleep_on(const void *chan, u64 deadline);
 bool wake_all(const void *chan);
 bool wake_thread(Thread *t, const void *chan);
@@ -239,8 +247,7 @@ void port_join(Port *p, Port *set);
 void port_leave(Port *p, Port *set);
 void leave_sets(Port *p);
 Port *port_ready(Port *p);
-i32 request_dead_name(Task *t, u32 name, Port *to, Port **previous);
-Port *request_no_senders(Port *p, Port *to);
+i32 request_notice(Task *t, u32 name, u32 id, u32 sync, Port *to, Port **previous);
 void run(Cpu *c);
 void dump(const Cpu *c);
 void watch_crashes(void);

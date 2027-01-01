@@ -480,15 +480,18 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 79: if (a[0]) *(u32 *)a[1] = task->cred.gid; return ok(1);
     case 80: case 243: return ok(0);
     case 353: case 354: case 355: case 356: case 357: case 358: return audit_call(n, a);
-    case 428: {
+    case 428: case 432: {
         lock();
         if (!K->session) K->session = port_new(PORT_FILE, 0);
         u32 name = give_right(task, K->session, RIGHT_SEND);
         unlock();
-        return ok(name);
+        if (n == 428) return ok(name);
+        *(u32 *)a[1] = name;
+        return ok(0);
     }
     case 429: return ok(task->cred.asid);
-    case 65: case 75: case 78: case 203: case 204: case 324: case 325: return ok(0);
+    case 75: return a[2] == 11 && !vm_zero(a[0], a[1]) ? fail(EPERM) : ok(0);
+    case 65: case 78: case 203: case 204: case 324: case 325: return ok(0);
     case 73: return vm_unmap(a[0], a[1]) ? fail(EINVAL) : ok(0);
     case 74: return vm_protect(a[0], a[1], (u32)a[2] & 7) ? fail(ENOMEM) : ok(0);
     case 96: case 100: return ok(0);

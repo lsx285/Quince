@@ -24,7 +24,62 @@ static void put_port(Call *c, Port *p)
     c->carried[c->nports++] = MOVE_SEND;
 }
 
+enum { MEM_CREATE = 0x20000 };
+
 static u32 map_flags(u32 flags) { return (flags & 1 ? 0 : VM_FIXED) | (flags & 0x4000 ? VM_OVERWRITE : 0); }
+
+typedef struct {
+    HANDLE section;
+    u64 off, size;
+} Memory;
+
+struct Remote {
+    Remote *next;
+    Call call;
+    u32 id, err;
+    bool done;
+    u8 out[256];
+};
+
+void memory_free(Port *p)
+{
+    Memory *m = (Memory *)p->object;
+    DuplicateHandle(server(), m->section, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    kfree(m, sizeof *m);
+    p->object = 0;
+}
+
+static u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy)
+{
+    HANDLE s;
+    if (!size || off > m->size || page_up(size) > m->size - off || off & (PAGE - 1)) return KERN_INVALID_ARGUMENT;
+    if (!DuplicateHandle(server(), m->section, GetCurrentProcess(), &s, 0, FALSE, DUPLICATE_SAME_ACCESS)) return KERN_RESOURCE_SHORTAGE;
+    u64 got = vm_map(flags & 1 ? page_up(*at) : page_down(*at), size, prot, map_flags(flags) | (copy ? 0 : VM_SHARED), s, m->off + off, m->off + m->size, (u8)(flags >> 24));
+    if (!got) {
+        CloseHandle(s);
+        return KERN_NO_SPACE;
+    }
+    *at = got;
+    return KERN_SUCCESS;
+}
+
+static u32 make_entry(Call *c, u64 size, u64 off, u32 perm)
+{
+    HANDLE s;
+    Memory m = {.size = page_up(off + size) - page_down(off)};
+    if (c->m->ndesc && c->m->desc[0].port) return KERN_NOT_SUPPORTED;
+    if (!size) return KERN_INVALID_ARGUMENT;
+    if (perm & MEM_CREATE) s = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(m.size >> 32), (DWORD)m.size, nullptr);
+    else s = vm_share(page_down(off), m.size, &m.off);
+    if (!s) return perm & MEM_CREATE ? KERN_RESOURCE_SHORTAGE : KERN_INVALID_ADDRESS;
+    if (!DuplicateHandle(GetCurrentProcess(), s, server(), &m.section, 0, FALSE, DUPLICATE_SAME_ACCESS)) return KERN_RESOURCE_SHORTAGE;
+    if (perm & MEM_CREATE) CloseHandle(s);
+    Memory *o = kalloc(sizeof *o);
+    *o = m;
+    put64(c, m.size);
+    put_port(c, port_new(PORT_MEMORY, (u64)o));
+    return 0;
+}
 
 static u32 vm_alloc(u64 *at, u64 size, u64 mask, u32 flags, u32 prot)
 {
@@ -181,13 +236,8 @@ static u32 port_call(Call *c, Task *t, u32 id)
         u32 kind = arg32(c, 4);
         c->m->desc[0].port = nullptr;
         old = nullptr;
-        if (kind == 72) {
-            err = request_dead_name(t, name, to, &old);
-            if (err) return err;
-        } else {
-            if (!(e = entry_of(t, name))) return KERN_INVALID_NAME;
-            old = request_no_senders(e->port, to);
-        }
+        err = request_notice(t, name, kind, arg32(c, 8), to, &old);
+        if (err) return err;
         c->port[c->nports] = old;
         c->carried[c->nports++] = MOVE_ONCE;
         return 0;
@@ -270,6 +320,7 @@ static u32 task_call(Call *c, Task *t, u32 id)
     case 3419:
         if (c->m->desc[0].port) port_destroy(c->m->desc[0].port);
         return 0;
+    case 3457: put_port(c, port_new(PORT_IDENTITY, t->pid)); return 0;
     }
     return MIG_BAD_ID;
 }
@@ -294,8 +345,10 @@ static u32 vm_call(Call *c, u32 id)
     case 4811: {
         if (trace) tracef("  map %llx+%llx mask %llx flags %x prot %u\n", a, b, arg64(c, 16), arg32(c, 24), arg32(c, 40));
         u32 flags = arg32(c, 24);
-        if (c->m->ndesc && c->m->desc[0].port) return KERN_NOT_SUPPORTED;
-        u32 err = vm_alloc(&a, b, arg64(c, 16), flags, arg32(c, 40) & 7);
+        Port *p = c->m->ndesc ? c->m->desc[0].port : nullptr;
+        if (p && (p->kind != PORT_MEMORY || p->dead)) return KERN_INVALID_ARGUMENT;
+        u32 prot = arg32(c, 40) & 7;
+        u32 err = p ? map_memory(&a, b, flags, prot, (Memory *)p->object, arg64(c, 28), arg32(c, 36)) : vm_alloc(&a, b, arg64(c, 16), flags, prot);
         put64(c, a);
         return err;
     }
@@ -312,6 +365,7 @@ static u32 vm_call(Call *c, u32 id)
         put32(c, 7);
         return 0;
     }
+    case 4817: return make_entry(c, a, b, arg32(c, 16));
     case 4822: return KERN_NOT_SUPPORTED;
     case 4815: case 4816: {
         Region r;
@@ -393,6 +447,55 @@ static u32 host_call(Call *c, Port *host, u32 id)
     return MIG_BAD_ID;
 }
 
+static u32 vm_remote(Call *c, Task *t, u32 id)
+{
+    static const u32 able[] = {4800, 4801, 4802, 4803, 4811, 4815, 4816, 4817};
+    bool ok = false;
+    for (u32 i = 0; i < countof(able); i++) ok |= able[i] == id;
+    if (!ok) return MIG_BAD_ID;
+    if (!t->controller) return KERN_INVALID_ARGUMENT;
+    Remote *r = kalloc(sizeof *r), **p = &t->remote;
+    u8 *out = c->out;
+    r->call = *c;
+    r->call.out = r->out;
+    r->id = id;
+    while (*p) p = &(*p)->next;
+    *p = r;
+    wake_all(&t->control);
+    while (!r->done && !sleep_on(r, FOREVER));
+    u32 err = r->done ? r->err : KERN_ABORTED;
+    if (r->done) {
+        u64 n = r->call.out - r->out;
+        *c = r->call;
+        memcpy(out, r->out, n);
+        c->out = out + n;
+    } else {
+        for (p = &t->remote; *p != r;) p = &(*p)->next;
+        *p = r->next;
+    }
+    kfree(r, sizeof *r);
+    return err;
+}
+
+static void remote_done(Task *t, u32 err)
+{
+    Remote *r = t->remote;
+    t->remote = r->next;
+    r->err = err;
+    r->done = true;
+    wake_all(r);
+}
+
+void remote_run(void)
+{
+    while (task->remote) remote_done(task, vm_call(&task->remote->call, task->remote->id));
+}
+
+void remote_end(Task *t)
+{
+    while (t->remote) remote_done(t, KERN_TERMINATED);
+}
+
 Msg *mig_call(Port *p, Msg *req)
 {
     static const u32 ndr[2] = {0, 1};
@@ -407,8 +510,13 @@ Msg *mig_call(Port *p, Msg *req)
     if (p->dead) err = KERN_TERMINATED;
     else if (p->kind == PORT_TASK && id / 100 == 32) err = port_call(&c, (Task *)p->object, id);
     else if (p->kind == PORT_TASK && id / 100 == 34) err = task_call(&c, (Task *)p->object, id);
-    else if (p->kind == PORT_TASK && id / 100 == 48) err = vm_call(&c, id);
+    else if (p->kind == PORT_TASK && id / 100 == 48) err = (Task *)p->object == task ? vm_call(&c, id) : vm_remote(&c, (Task *)p->object, id);
     else if (p->kind == PORT_TASK && (id == 8000 || id == 8001)) err = 0;
+    else if (p->kind == PORT_IDENTITY && id == 3458) {
+        Task *t = task_find((u32)p->object);
+        if (t) put_port(&c, t->self);
+        err = t ? 0 : KERN_INVALID_ARGUMENT;
+    }
     else if (p->kind == PORT_THREAD) err = thread_call(&c, (Thread *)p->object, id);
     else if (p->kind == PORT_HOST) err = host_call(&c, p, id);
     else if (p->kind == PORT_CLOCK && id == 1000) {
@@ -611,10 +719,9 @@ static u32 locked_trap(u32 n, const u64 *a)
     case 77: {
         Port *to = nullptr, *old = nullptr;
         u8 carried;
-        if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         if (a[4] && take_right(task, (u32)a[4], (u32)a[5], &to, &carried)) return KERN_INVALID_CAPABILITY;
-        if (a[2] == 72) request_dead_name(task, (u32)a[1], to, &old);
-        else old = request_no_senders(e->port, to);
+        i32 err = request_notice(task, (u32)a[1], (u32)a[2], (u32)a[3], to, &old);
+        if (err) return (u32)err;
         *(u32 *)a[6] = old ? give_carried(task, old, MOVE_ONCE) : 0;
         return 0;
     }
