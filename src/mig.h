@@ -33,5 +33,7 @@ struct Memory {
 Memory *memory_new(u64 at, u64 size);
 u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy);
 u32 iokit_call(Call *c, Port *p, u32 id);
+u32 hid_device(Call *c, u32 device, u32 id);
+u64 hid_entry(u32 device);
 Port *surface_connect(void);
 u32 surface_call(Call *c, Port *p);

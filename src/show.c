@@ -120,10 +120,54 @@ static void touch(HWND window, LPARAM l, Phase phase)
     touch_send(min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0), phase);
 }
 
+static const u8 USAGE[128] = {
+    0, 41, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 43, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 40, 227, 4, 22,
+    7, 9, 10, 11, 13, 14, 15, 51, 52, 53, 225, 49, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 229, 85, 226, 44, 57, 58, 59, 60, 61, 62,
+    63, 64, 65, 66, 67, 83, 71, 95, 96, 97, 86, 92, 93, 94, 87, 89, 90, 91, 98, 99, 0, 0, 100, 68, 69, 103,
+};
+static const struct {
+    u8 code, usage;
+} EXTENDED[] = {
+    {0x1C, 88}, {0x1D, 231}, {0x35, 84}, {0x37, 70}, {0x38, 230}, {0x47, 74}, {0x48, 82}, {0x49, 75}, {0x4B, 80}, {0x4D, 79},
+    {0x4F, 77}, {0x50, 81}, {0x51, 78}, {0x52, 73}, {0x53, 76}, {0x5B, 224}, {0x5C, 228}, {0x5D, 101},
+};
+
+static void key(LPARAM l)
+{
+    u32 code = l >> 16 & 0x7F, usage = l >> 24 & 1 ? 0 : USAGE[code];
+    bool down = !(l >> 31 & 1);
+    for (u32 i = 0; i < countof(EXTENDED) && l >> 24 & 1; i++)
+        if (EXTENDED[i].code == code) usage = EXTENDED[i].usage;
+    if (usage && !(down && l >> 30 & 1)) hid_key(usage, down);
+}
+
+static bool control(HWND window, UINT id, WPARAM w, LPARAM l)
+{
+    static double x, y;
+    RECT r;
+    switch (id) {
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK:
+        GetClientRect(window, &r);
+        x = min(max((i16)LOWORD(l), 0), r.right) / (double)r.right, y = min(max((i16)HIWORD(l), 0), r.bottom) / (double)r.bottom;
+        if (w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) SetCapture(window);
+        else if (GetCapture() == window) ReleaseCapture();
+        hid_pointer(x, y, (w & MK_LBUTTON ? 1 : 0) | (w & MK_RBUTTON ? 2 : 0) | (w & MK_MBUTTON ? 4 : 0));
+        return true;
+    case WM_MOUSEWHEEL: hid_scroll(0, (i16)HIWORD(w) / 120.0); return true;
+    case WM_MOUSEHWHEEL: hid_scroll((i16)HIWORD(w) / -120.0, 0); return true;
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+        if (w == VK_F4 && l >> 29 & 1) return false;
+        key(l);
+        return true;
+    case WM_CHAR: case WM_SYSCHAR: return true;
+    }
+    return false;
+}
+
 static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
 {
     static u64 moved;
-    if (display == DESKTOP && id >= WM_MOUSEFIRST && id <= WM_MOUSELAST) return 0;
+    if (display == DESKTOP && control(window, id, w, l)) return 0;
     switch (id) {
     case WM_LBUTTONDOWN:
         SetCapture(window);

@@ -3,7 +3,7 @@
 Runs Apple's iOS development tools on x86-64 Windows, without a macOS virtual machine.
 Pure C23, Windows APIs only, no third-party libraries.
 
-**Status: early work in progress. Xcode and the iOS Simulator do not run yet.**
+**Status: work in progress. Projects build from the command line and run in the iOS Simulator. Xcode opens its first window, but is not usable yet.**
 
 | Stage | State |
 | --- | --- |
@@ -11,11 +11,12 @@ Pure C23, Windows APIs only, no third-party libraries.
 | Mach-O and dyld shared cache loader | works |
 | arm64 to x86-64 JIT, tuned for Arrow Lake | works |
 | XNU system call and Mach IPC layer | enough for the tools below |
-| Apple's `launchd` and core daemons | start, `securityd` still aborts |
-| `clang`, `swiftc`, `sw_vers`, `xcodebuild -showsdks` | work |
-| `xcodebuild` on a project | not yet |
-| iOS Simulator runtime and display | planned |
-| Xcode user interface and previews | planned |
+| Apple's `launchd` and core daemons | work |
+| `clang`, `swiftc`, `sw_vers`, `xcodebuild` on a project | work |
+| iOS 27.3 Simulator: boot, install, launch, display, touch | works, some background services crash |
+| Mac windows, drawn in software, with mouse and keyboard | test apps work, needs manual set-up that `quince` does not do yet |
+| Xcode user interface | opens its first window |
+| Xcode previews, one Windows window per Mac window, GPU drawing | planned |
 
 ## Design
 
@@ -43,9 +44,15 @@ quince unapfs <image> <dir>
 quince prepare <root>
 quince run <root> <program> [arguments]
 quince sudo <root> <program> [arguments]
+quince show <root>
+quince desktop <root>
 quince ps <root>
 quince stop <root>
 ```
+
+`quince show` opens the screen of the booted simulator, where the mouse acts as a finger. `quince desktop` opens the Mac desktop. There, left Ctrl is Command, Alt is Option and the Windows key is Control.
+
+Simulators are managed with Apple's own tool, for example `quince run <root> /Applications/Xcode.app/Contents/Developer/usr/bin/simctl list`.
 
 Set `QUINCE_TRACE=1` to log system calls. `quince ps` shows what each thread is waiting in.
 

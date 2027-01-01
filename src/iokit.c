@@ -3,7 +3,8 @@
 enum { NOT_FOUND = (i32)0xE00002F0, NO_DEVICE = (i32)0xE00002C0, BAD_ARGUMENT = (i32)0xE00002C2, UNSUPPORTED = (i32)0xE00002C7 };
 enum : u32 { DICTIONARY = 1, ARRAY, SET, NUMBER, SYMBOL = 8, CHARS, DATA, FLAG, END = 0x80000000 };
 enum { RECURSIVE = 1, PARENTS = 2 };
-enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, HID, DRIVE, DISK, SYSTEM_VOLUME, BOOT_VOLUME, NODES };
+#define ENTRY 0x100000100
+enum { ROOT, PLATFORM, POWER, RESOURCES, CHOSEN, OPTIONS, SURFACE, HID, DRIVE, DISK, SYSTEM_VOLUME, BOOT_VOLUME, POINTER, KEYBOARD, NODES };
 
 typedef struct Property {
     const char *name;
@@ -29,6 +30,11 @@ static const Property HID_INPUT[] = {
 };
 
 static const Property INTERCONNECT[] = {STR("Physical Interconnect", "Apple Fabric"), STR("Physical Interconnect Location", "Internal")};
+
+#define HID_SERVICE(page, usage, product) \
+    {"HIDServiceSupport", FLAG, 1}, {"DeviceUsagePairs", ARRAY, 1, .item = &(const Property)DICT(nullptr, ((const Property[]){WORD("DeviceUsagePage", page), WORD("DeviceUsage", usage)}))}, \
+    WORD("PrimaryUsagePage", page), WORD("PrimaryUsage", usage), STR("Transport", "USB"), STR("Product", product), WORD("VendorID", 1452), WORD("ProductID", 591), \
+    WORD("LocationID", usage), WORD("QueueSize", 16384)
 
 #define VOLUME(number, minor, whole, id) { \
     STR("BSD Name", "disk1" number), WORD("BSD Major", 1), WORD("BSD Minor", minor), WORD("BSD Unit", 1), STR("UUID", id), \
@@ -64,8 +70,15 @@ static const struct {
     [DISK] = {"AppleAPFSMedia", "AppleAPFSMedia:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DRIVE, false, VOLUME("", 4, 1, "3E1E5D0C-27A3-4B0E-9C55-5175696E0001")},
     [SYSTEM_VOLUME] = {"Macintosh HD", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s1", 5, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0011")},
     [BOOT_VOLUME] = {"Preboot", "AppleAPFSVolume:IOMedia:IOStorage:IOService:IORegistryEntry:OSObject", DISK, false, VOLUME("s2", 6, 0, "3E1E5D0C-27A3-4B0E-9C55-5175696E0012")},
+    [POINTER] = {"QuincePointer", "IOHIDEventDriver:IOHIDEventService:IOService:IORegistryEntry:OSObject", PLATFORM, false, {
+        HID_SERVICE(1, 2, "Quince Pointer"),
+        STR("HIDPointerAccelerationType", "HIDMouseAcceleration"), STR("HIDScrollAccelerationType", "HIDMouseScrollAcceleration"), LONG("HIDPointerResolution", 400 << 16), LONG("HIDScrollResolution", 9 << 16),
+    }},
+    [KEYBOARD] = {"QuinceKeyboard", "IOHIDEventDriver:IOHIDEventService:IOService:IORegistryEntry:OSObject", PLATFORM, false, {HID_SERVICE(1, 6, "Quince Keyboard")}},
 };
 static_assert(NODES <= countof(K->io_node));
+
+u64 hid_entry(u32 device) { return ENTRY + POINTER + device; }
 
 typedef struct {
     u32 n, at;
@@ -129,8 +142,21 @@ static bool same(const u8 *value, const char *s)
 static bool has(u32 node, const u8 *name, const u8 *value)
 {
     for (const Property *v = NODE[node].property; v < NODE[node].property + countof(NODE[node].property) && v->name; v++)
-        if (v->type == CHARS && same(name, v->name)) return same(value, v->text);
+        if (same(name, v->name)) return v->type == CHARS ? same(value, v->text) : v->type == NUMBER ? (rd32(value) >> 24 & 0x7F) == NUMBER && rd64(value + 4) == v->number : v->type == FLAG && rd32(value) << 1 == (FLAG << 24 | v->size) << 1;
     return false;
+}
+
+static bool has_all(u32 node, const u8 *p, const u8 *end)
+{
+    u32 key = rd32(p), type = key >> 24 & 0x7F, n = key & 0xFFFFFF;
+    p += 4;
+    for (u32 i = 0; i < n; i++) {
+        const u8 *value = type == DICTIONARY ? skip(p, end) : p;
+        if (type == DICTIONARY && !has(node, p, value)) return false;
+        if (type == ARRAY && has_all(node, p, end)) return true;
+        p = skip(value, end);
+    }
+    return type == DICTIONARY;
 }
 
 static bool matches(u32 node, const u8 *p, const u8 *end)
@@ -147,7 +173,9 @@ static bool matches(u32 node, const u8 *p, const u8 *end)
         } else if (same(p, "IONameMatch")) {
             if (!same(value, NODE[node].name)) return false;
         } else if (same(p, "IORegistryEntryID")) {
-            if (rd64(value + 4) != 0x100000100 + node) return false;
+            if (rd64(value + 4) != ENTRY + node) return false;
+        } else if (same(p, "IOPropertyMatch")) {
+            if (!has_all(node, value, end)) return false;
         } else if (!has(node, p, value)) {
             if (trace) tracef("[%u] IOKit match key %.40s\n", task->pid, (const char *)p + 4);
             return false;
@@ -157,15 +185,21 @@ static bool matches(u32 node, const u8 *p, const u8 *end)
     return count;
 }
 
+static const u8 *table(const Call *c, u32 off, const u8 **end)
+{
+    const u8 *p = c->in + off + 4;
+    if (c->end - p < 8) return nullptr;
+    u32 n = rd32(p - 4);
+    *end = p + n;
+    return n < 8 || n > (u64)(c->end - p) || rd32(p) != 0xD3 || (rd32(p + 4) >> 24 & 0x7F) != DICTIONARY ? nullptr : p;
+}
+
 static Iterator find(const Call *c, u32 off)
 {
     Iterator it = {};
-    const u8 *p = c->in + off + 4;
-    if (c->end - p < 8) return it;
-    u32 n = rd32(p - 4);
-    if (n < 8 || n > (u64)(c->end - p) || rd32(p) != 0xD3 || (rd32(p + 4) >> 24 & 0x7F) != DICTIONARY) return it;
-    for (u32 i = PLATFORM; i < NODES; i++)
-        if (matches(i, p, p + n)) it.node[it.n++] = (u8)i;
+    const u8 *end, *p = table(c, off, &end);
+    for (u32 i = PLATFORM; p && i < NODES; i++)
+        if (matches(i, p, end)) it.node[it.n++] = (u8)i;
     return it;
 }
 
@@ -213,7 +247,7 @@ static u8 *add_value(u8 *p, const Property *v, u32 end)
         memcpy(p, &head, 4);
         p += 4;
         for (u32 i = 0; i < n; i++) {
-            const Property number = LONG(nullptr, v->number), *item = v->type == ARRAY ? &number : &v->item[i];
+            const Property number = LONG(nullptr, v->number), *item = v->item ? &v->item[i] : &number;
             if (item->name) p = add(p, SYMBOL, item->name, (u32)strlen(item->name) + 1, 0);
             p = add_value(p, item, i == n - 1 ? END : 0);
         }
@@ -348,6 +382,7 @@ static u32 entry_call(Call *c, u32 node, u32 id)
         put_text(c, path, (size_t)n);
         return 0;
     }
+    case 2828: put32(c, node == HID || node == POINTER || node == KEYBOARD ? 0 : UNSUPPORTED); return 0;
     case 2829:
         if (!(plane = text(c, &off))) return BAD_ARGUMENT;
         put32(c, strcmp(plane, "IODeviceTree") ? !strcmp(plane, "IOService") : NODE[node].tree);
@@ -364,7 +399,13 @@ static u32 entry_call(Call *c, u32 node, u32 id)
         put_port(c, node == SURFACE ? surface_connect() : port_new(PORT_IOCONNECT, node));
         put32(c, 0);
         return 0;
-    case 2871: put64(c, 0x100000100 + node); return 0;
+    case 2871: put64(c, ENTRY + node); return 0;
+    case 2882: {
+        const u8 *end, *t = table(c, 0, &end);
+        if (!t) return BAD_ARGUMENT;
+        put32(c, matches(node, t, end));
+        return 0;
+    }
     case 2878: case 2888: {
         u32 n = 0;
         while (n < countof(NODE[node].property) && NODE[node].property[n].name) n++;
@@ -419,6 +460,10 @@ static u32 map_hid(Call *c)
 
 static u32 hid_call(Call *c, u32 id)
 {
+    if (id == 2821) {
+        put32(c, 0);
+        return 0;
+    }
     enum { MEMORY = 2863, METHOD = 2865, NOTIFY = 2867 };
     if (id == MEMORY) return map_hid(c);
     if (id == METHOD) {
@@ -442,6 +487,7 @@ u32 iokit_call(Call *c, Port *p, u32 id)
         return 0;
     }
     if (p->kind == PORT_IOCONNECT && p->object == HID) return hid_call(c, id);
+    if (p->kind == PORT_IOCONNECT && (p->object == POINTER || p->object == KEYBOARD)) return hid_device(c, (u32)p->object - POINTER, id);
     if (id == 2865 && p->kind == PORT_SURFACES) return surface_call(c, p);
     if (id == 2865) tracef("[%u] IOKit %s method %u\n", task->pid, NODE[p->object].name, arg32(c, 0));
     return id == 2865 ? UNSUPPORTED : MIG_BAD_ID;

@@ -71,7 +71,10 @@ static uint32_t make_insn(const Pattern *p)
         if (!(p->mask >> 16 & 31)) i = fix_reg(i, 16, 1);
         if (!(i >> 26 & 1)) {
             i = fix_reg(i, 0, 1);
-            if ((i & 0x3A000000) == 0x28000000) i = fix_reg(i, 10, 1);
+            if ((i & 0x3A000000) == 0x28000000) {
+                i = fix_reg(i, 10, 1);
+                if ((i >> 10 & 31) == (i & 31)) i = (i & ~31u) | 31;
+            }
         }
         if (p->value == 0x08207C00) i = (i & ~(1u << 16 | 1u)) | 1u << 17 | 1u << 1;
     } else if (p->kind != VEC || (i & 0x7F000000) == 0x1E000000 || (i & 0x9FE08400) == 0x0E000400) {

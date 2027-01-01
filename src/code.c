@@ -207,6 +207,10 @@ bool jit_fault(EXCEPTION_POINTERS *e, Cpu *c)
     u64 fault = r->ExceptionInformation[1];
     bool memory = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
     if (!memory && r->ExceptionCode != (DWORD)EXCEPTION_FLT_INVALID_OPERATION && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_TRAPS && r->ExceptionCode != (DWORD)STATUS_FLOAT_MULTIPLE_FAULTS) return false;
+    if (memory && r->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT && !x->Rax) {
+        x->Rip = (u64)thunks[T_MISS];
+        return true;
+    }
     if (memory && fault - CODE_BASE < TABLES) return VirtualAlloc((void *)(fault & ~(u64)(GRAIN - 1)), GRAIN, MEM_COMMIT, PAGE_READWRITE);
     if (!c || x->Rip - (u64)base >= CODE_SIZE) return false;
     if (x->Rip < (u64)units_from) {

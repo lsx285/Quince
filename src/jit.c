@@ -1490,13 +1490,13 @@ static bool pair(u32 i)
     } else if (!l) {
         store_int(lg, rt, lo);
         store_int(lg, t2, hi);
-    } else if (rt != 31 && dst(rt) == b) {
-        ins(0, lg == 3 || op == 1, op == 1 ? 0x63 : 0x8B, RDX, lo);
-        load_int(lg, op == 1 ? 2 : 1, t2, hi);
-        fin(rt, RDX);
-    } else {
+    } else if (t2 != 31 && dst(t2) == b) {
+        ins(0, lg == 3 || op == 1, op == 1 ? 0x63 : 0x8B, RDX, hi);
         load_int(lg, op == 1 ? 2 : 1, rt, lo);
+        fin(t2, RDX);
+    } else {
         load_int(lg, op == 1 ? 2 : 1, t2, hi);
+        load_int(lg, op == 1 ? 2 : 1, rt, lo);
     }
     if (mode & 1) bump(rn, b, off);
     return true;

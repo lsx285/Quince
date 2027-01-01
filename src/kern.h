@@ -164,6 +164,7 @@ typedef struct Host {
 } Host;
 
 typedef enum { PHONE, DESKTOP, DISPLAYS } Display;
+enum { HID_POINTER, HID_KEYBOARD, HID_DEVICES };
 
 typedef struct {
     u64 magic, used, committed;
@@ -176,6 +177,10 @@ typedef struct {
     bool stopping;
     Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[16];
     struct Memory *hid_memory;
+    struct {
+        struct Memory *queue;
+        Port *notify;
+    } hid[HID_DEVICES];
     u32 next_pid, next_coalition, directory;
     FileLock *file_locks;
     char boot_id[37];
@@ -231,6 +236,9 @@ bool surface_shown(Display d, Shown *out);
 typedef enum { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP } Phase;
 void touch_register(Port *p);
 void touch_send(double x, double y, Phase phase);
+void hid_pointer(double x, double y, u32 buttons);
+void hid_scroll(double x, double y);
+void hid_key(u32 usage, bool down);
 HANDLE frame_event(Display d);
 void show_main(const wchar_t *dir, Display d);
 void surface_unport(Port *p);
