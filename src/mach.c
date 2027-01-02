@@ -522,6 +522,10 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
         put32(c, arg32(c, 8) || (words == 4 && !w[0]));
         return 0;
     }
+    case 3614: case 3615:
+        for (u32 i = 0; i < 32; i++) put_port(c, nullptr);
+        put32(c, 0);
+        return 0;
     case 3616: case 3613: return 0;
     }
     return MIG_BAD_ID;

@@ -59,13 +59,13 @@ static int cmd_ps(wchar_t **a)
 
 static int cmd_show(wchar_t **a)
 {
-    show_main(a[0], PHONE);
+    show_main(a[0]);
     return 0;
 }
 
 static int cmd_desktop(wchar_t **a)
 {
-    show_main(a[0], DESKTOP);
+    desk_main(a[0]);
     return 0;
 }
 

@@ -16,7 +16,6 @@ typedef struct Surface {
     Port *port;
     Value *values;
     u32 id, refs, bytes;
-    bool screen;
     u8 info[INFO];
 } Surface;
 
@@ -316,8 +315,6 @@ static u32 create(Client *c, u32 parent, const u8 *in, u64 n, u8 *out)
     memcpy(s->info + 0x70, &parent, 4);
     memcpy(s->info + 0x78, &trace_id, 8);
     memcpy(s->info + 0x80, &protection, 8);
-    const u8 *name = value_of(d, "IOSurfaceName");
-    s->screen = name && named(name, "QuartzCore") && f[5] == 'BGRA' && strstr(task->path, "/WindowServer");
     K->surfaces = s;
     u8 key[24] = {18, 0, 0, SYMBOL};
     memcpy(key + 4, "CreationProperties", 18);
@@ -499,16 +496,16 @@ u32 surface_call(Call *c, Port *p)
     return 0;
 }
 
-static void present(Display display, const Surface *s, u32 left, u32 top, u32 right, u32 bottom)
+static void present(const Surface *s, u32 left, u32 top, u32 right, u32 bottom)
 {
-    u32 *d = K->display[display].dirty;
+    u32 *d = K->dirty;
     bool fresh = d[2] <= d[0];
     d[0] = fresh ? left : min(d[0], left);
     d[1] = fresh ? top : min(d[1], top);
     d[2] = fresh ? right : max(d[2], right);
     d[3] = fresh ? bottom : max(d[3], bottom);
-    K->display[display].shown = s->id;
-    SetEvent(frame_event(display));
+    K->shown = s->id;
+    SetEvent(frame_event(PHONE));
 }
 
 u32 iokit_trap(const u64 *a)
@@ -529,7 +526,6 @@ u32 iokit_trap(const u64 *a)
     case 2: case 3:
         if (a[1] == 3 && !(a[3] & 1)) _InterlockedIncrement((volatile long *)&t->seed);
         if (a[4]) *(u32 *)a[4] = t->seed;
-        if (a[1] == 3 && m->s->screen) present(DESKTOP, m->s, 0, 0, (u32)rd64(m->s->info + 0x28), (u32)rd64(m->s->info + 0x30));
         return 0;
     case 4: m->detached = true; return 0;
     case 5:
@@ -547,34 +543,46 @@ void surface_present(const Msg *m)
     if (m->size < 24 + sizeof w) return;
     memcpy(w, m->body, sizeof w);
     const Surface *s = (const Surface *)m->desc[0].port->object;
-    if (w[5] == 0xE0FACE01 && s) present(PHONE, s, w[22], w[23], w[22] + w[24], w[23] + w[25]);
+    if (w[5] == 0xE0FACE01 && s) present(s, w[22], w[23], w[22] + w[24], w[23] + w[25]);
 }
 
-bool surface_shown(Display d, Shown *out)
+const u8 *surface_view(u32 id, Shown *out)
+{
+    const Surface *s = surface_of(id);
+    const u8 *at = nullptr;
+    HANDLE h;
+    if (s && DuplicateHandle(server(), s->pixels->section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        at = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(h);
+    }
+    if (at) {
+        u64 f[5];
+        memcpy(f, s->info + 0x20, sizeof f);
+        *out = (Shown){.width = (u32)f[1], .height = (u32)f[2], .row = (u32)f[3], .pixels = at + s->pixels->off + f[4]};
+    }
+    return at;
+}
+
+bool surface_shown(Shown *out)
 {
     static struct {
         u32 id;
         const u8 *at;
+        Shown shown;
     } views[16], *v;
     lock();
-    const Surface *s = K->display[d].shown ? surface_of(K->display[d].shown) : nullptr;
-    HANDLE h;
-    if (s && (v = &views[s->id % countof(views)])->id != s->id) {
+    u32 id = K->shown, *dirty = K->dirty;
+    v = &views[id % countof(views)];
+    if (id && v->id != id) {
         if (v->at) UnmapViewOfFile(v->at);
-        *v = (typeof(*v)){};
-        if (DuplicateHandle(server(), s->pixels->section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-            v->at = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
-            CloseHandle(h);
-        }
-        if (v->at) v->id = s->id;
+        v->at = surface_view(id, &v->shown);
+        v->id = v->at ? id : 0;
     }
-    bool ok = s && v->at;
+    bool ok = id && v->at;
     if (ok) {
-        u32 *dirty = K->display[d].dirty;
-        u64 f[5];
-        memcpy(f, s->info + 0x20, sizeof f);
-        *out = (Shown){(u32)f[1], (u32)f[2], (u32)f[3], dirty[0], dirty[1], dirty[2], dirty[3], v->at + s->pixels->off + f[4]};
-        memset(dirty, 0, sizeof K->display[d].dirty);
+        *out = v->shown;
+        out->left = dirty[0], out->top = dirty[1], out->right = dirty[2], out->bottom = dirty[3];
+        memset(dirty, 0, sizeof K->dirty);
     }
     unlock();
     return ok;

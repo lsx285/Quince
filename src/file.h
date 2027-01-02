@@ -2,7 +2,7 @@
 #include "kern.h"
 #include "errno.h"
 
-enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM, F_CONSOLE, F_AUDIO };
+enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM, F_CONSOLE, F_AUDIO, F_DESK };
 enum {
     O_ACCMODE = 3, O_NONBLOCK = 4, O_APPEND = 8, O_NOFOLLOW = 0x100, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800, O_EVTONLY = 0x8000,
     O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_SHLOCK = 0x10, O_EXLOCK = 0x20, O_NOFOLLOW_ANY = 0x20000000, AT_NOFOLLOW = 0x820,
@@ -78,6 +78,8 @@ Ret net_control(u32 cmd, u64 arg);
 void net_describe(HANDLE to);
 u64 audio_read(void *buf, u64 n);
 u64 audio_write(const void *buf, u64 n);
+i32 desk_read(void *buf, u64 n);
+void desk_write(const void *buf, u64 n);
 void audio_start(void);
 u32 net_route(const u8 *request, u64 n, u8 *reply, u32 room);
 u32 net_source(const u8 *request, u8 *reply);

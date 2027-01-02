@@ -205,9 +205,8 @@ typedef struct {
     struct Lock **locks;
     struct Surface *surfaces;
     u32 surface_id;
-    struct {
-        u32 shown, dirty[4];
-    } display[DISPLAYS];
+    u32 shown, dirty[4];
+    struct Desk *desk;
     Port *touch;
     alignas(64) volatile u32 lock;
 } Kernel;
@@ -249,7 +248,8 @@ typedef struct {
     const u8 *pixels;
 } Shown;
 void surface_present(const Msg *m);
-bool surface_shown(Display d, Shown *out);
+const u8 *surface_view(u32 id, Shown *out);
+bool surface_shown(Shown *out);
 typedef enum { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP } Phase;
 void touch_register(Port *p);
 void touch_send(double x, double y, Phase phase);
@@ -257,7 +257,8 @@ void hid_pointer(double x, double y, u32 buttons);
 void hid_scroll(double x, double y);
 void hid_key(u32 usage, bool down);
 HANDLE frame_event(Display d);
-void show_main(const wchar_t *dir, Display d);
+void show_main(const wchar_t *dir);
+void desk_main(const wchar_t *dir);
 void surface_unport(Port *p);
 u32 iokit_trap(const u64 *a);
 void iterator_free(Port *p);

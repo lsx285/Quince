@@ -231,12 +231,13 @@ static u32 device_kind(const char *real)
     if (tty_name(real)) return F_TTY;
     if (!strcmp(real, "console")) return F_CONSOLE;
     if (!strcmp(real, "audio")) return F_AUDIO;
+    if (!strcmp(real, "windows")) return F_DESK;
     return ~0u;
 }
 
 static void device_stat(u32 kind, Stat *s)
 {
-    static const u32 rdev[] = {[F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000, [F_CONSOLE] = 0, [F_AUDIO] = 0x12000000};
+    static const u32 rdev[] = {[F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000, [F_CONSOLE] = 0, [F_AUDIO] = 0x12000000, [F_DESK] = 0x13000000};
     *s = (Stat){.ino = 300 + kind, .mode = 0020666, .nlink = 1};
     if (kind == F_PIPE) s->mode = 0010600;
     else if (kind == F_SOCKET) s->mode = 0140666;
@@ -365,6 +366,12 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
         return ok(n);
     case F_DIR: return fail(EISDIR);
     case F_AUDIO: return ok(write ? audio_write(buf, n) : audio_read(buf, n));
+    case F_DESK: {
+        i32 e = 0;
+        if (write) desk_write(buf, n);
+        else e = desk_read(buf, n);
+        return e ? fail(e) : ok(n);
+    }
     case F_CONSOLE:
         if (write) tracef("%.*s", (int)n, (char *)buf);
         return ok(write ? n : 0);
@@ -479,7 +486,7 @@ static u32 put_entry(u64 at, u64 ino, u64 next, const char *name, u32 len, u8 ty
 
 static bool next_device(File *f, char *name)
 {
-    static const char *const fixed[] = {".", "..", "null", "zero", "random", "urandom", "console", "audio", "ptmx", "tty"};
+    static const char *const fixed[] = {".", "..", "null", "zero", "random", "urandom", "console", "audio", "windows", "ptmx", "tty"};
     u64 i = f->cookie;
     while (i >= countof(fixed) && i < countof(fixed) + PTYS && !K->ptys[i - countof(fixed)]) i++;
     f->cookie = i;
