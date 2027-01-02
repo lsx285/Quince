@@ -278,9 +278,10 @@ static Ret change_ids(u32 n, const u64 *a)
     return ok(0);
 }
 
+enum { INITIAL = 1, GRAPHIC = 0x10, TTY = 0x20, CONSOLE = 0x2000, AUTHENTICATED = 0x4000 };
+
 static void put_audit(const Cred *c, u32 *v)
 {
-    enum { INITIAL = 1, GRAPHIC = 0x10, TTY = 0x20, CONSOLE = 0x2000, AUTHENTICATED = 0x4000 };
     memset(v, 0, 48);
     v[0] = c->auid;
     v[4] = 4;
@@ -323,6 +324,7 @@ static Ret audit_call(u32 n, const u64 *a)
         if (v[9] == ~0u) v[9] = 100000 + task->pid;
         c->asid = v[9];
         c->aflags = v[10];
+        if (c->aflags & GRAPHIC) K->console = task;
         return ok(0);
     }
     return fail(ENOSYS);
@@ -394,6 +396,7 @@ static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
             n = 56;
             break;
         case 20: n = 40; break;
+        case 30: memcpy(b, &t->platform, 4), n = 4; break;
         }
         if (n && size >= n) memcpy((void *)buf, b, n), r = ok(n);
         else if (n) r = fail(ENOMEM);
@@ -605,13 +608,18 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     }
     case 372: return ok(self->tid);
     case 381: {
-        constexpr u32 CONTAINER_PATH = 4, QUARANTINE_PATH = 0x50, QUARANTINE_FD = 0x52, QUARANTINE_MOUNT = 0x58;
+        constexpr u32 CONTAINER_PATH = 4, ISSUE = 5, QUARANTINE_PATH = 0x50, QUARANTINE_FD = 0x52, QUARANTINE_MOUNT = 0x58;
         const char *policy = (const char *)a[0];
         if (!strcmp(policy, "AMFI") && a[1] == 0x5A) {
             *(u64 *)((u64 *)a[2])[1] = 0x1FF;
             return ok(0);
         }
         if (!strcmp(policy, "Sandbox") && a[1] == CONTAINER_PATH) return fail(ENOENT);
+        if (!strcmp(policy, "Sandbox") && a[1] == ISSUE) {
+            const u64 *v = (const u64 *)a[2];
+            snprintf((char *)v[4], 16368, "quince;%s;%s", (const char *)v[0], v[2] ? (const char *)v[2] : "");
+            return ok(0);
+        }
         if (!strcmp(policy, "Quarantine") && (a[1] == QUARANTINE_PATH || a[1] == QUARANTINE_FD || a[1] == QUARANTINE_MOUNT)) return fail(ENOATTR);
         if (!strcmp(policy, "Sandbox") || !strcmp(policy, "Quarantine")) return ok(0);
         tracef("mac_syscall %s %llu\n", policy, a[1]);

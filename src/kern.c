@@ -333,6 +333,7 @@ Task *task_find(u32 pid)
 
 void task_cleanup(Task *t, u32 status)
 {
+    if (K->console == t) K->console = nullptr;
     sync_forget(t);
     remote_end(t);
     if (t->controller) {

@@ -861,7 +861,9 @@ int client_main(const wchar_t *dir, bool root, char **argv)
     task = task_new(K->kernel);
     task->cred = root ? LOCAL_ROOT : LOCAL_USER;
     strcpy(task->login, "quince");
-    set_port(&task->special[4], K->init->registered[0]);
+    bool session = K->console && !root;
+    if (session) task->cred.asid = K->console->cred.asid;
+    set_port(&task->special[4], session ? K->console->special[4] : K->init->registered[0]);
     task->winpid = GetCurrentProcessId();
     task->client = true;
     task->traced = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);

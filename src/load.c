@@ -4,10 +4,11 @@
 u64 cache_base;
 char exec_path[1024];
 
-enum { MH_MAGIC_64 = 0xFEEDFACF, FAT_MAGIC = 0xCAFEBABE, CPU_ARM64 = 0x100000C, LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_MAIN = 0x80000028 };
+enum { MH_MAGIC_64 = 0xFEEDFACF, FAT_MAGIC = 0xCAFEBABE, CPU_ARM64 = 0x100000C, LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_BUILD_VERSION = 0x32, LC_MAIN = 0x80000028 };
 
 typedef struct {
     u64 base, entry, top, size;
+    u32 platform;
 } Loaded;
 
 static i32 load_macho(const char *path, u64 at, Loaded *out)
@@ -44,7 +45,7 @@ static i32 load_macho(const char *path, u64 at, Loaded *out)
     u64 base = vm_map(at ? at : lo, hi - lo, 0, at || lo >= ARENA_LO ? VM_FIXED : 0, nullptr, 0, 0, 0);
     if (!base) return ENOMEM;
     u64 slide = base - lo;
-    *out = (Loaded){base, 0, base + hi - lo, hi - lo};
+    *out = (Loaded){base, 0, base + hi - lo, hi - lo, 0};
     c = h + 32;
     for (u32 i = 0; i < ncmds; i++, c += rd32(c + 4)) {
         u32 cmd = rd32(c);
@@ -59,6 +60,8 @@ static i32 load_macho(const char *path, u64 at, Loaded *out)
                 u64 end = min(page_up(va + fs), va + vs);
                 memset((void *)(va + fs), 0, end - va - fs);
             }
+        } else if (cmd == LC_BUILD_VERSION) {
+            if (!out->platform) out->platform = rd32(c + 8);
         } else if (cmd == LC_UNIXTHREAD) {
             out->entry = rd64(c + 16 + 32 * 8) + slide;
         }
@@ -228,6 +231,7 @@ i32 load_process(const char *path, char **argv, char **envp, Image *out)
     Loaded app;
     i32 err = load_macho(path, 0, &app);
     if (err) return err;
+    task->platform = app.platform;
     u64 size = 8 << 20, stack = vm_map(ARENA_HI - (64 << 20), size, PROT_R | PROT_W, 0, nullptr, 0, 0, 30), sp = stack + size;
     char buf[1100];
     u64 apple[32], r[6];

@@ -94,7 +94,7 @@ struct Task {
     Task *next, *parent;
     Port *self, *special[16];
     Cred cred;
-    u32 pid, pgid, sid, winpid, state, status, hash[256], cap, free;
+    u32 pid, pgid, sid, winpid, platform, state, status, hash[256], cap, free;
     Entry *names;
     Thread *threads;
     Port *registered[3];
@@ -172,7 +172,7 @@ typedef struct {
     void *free[40];
     Thread *chan[CHANNELS];
     Task *tasks;
-    Task *kernel, *init;
+    Task *kernel, *init, *console;
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
     bool stopping;

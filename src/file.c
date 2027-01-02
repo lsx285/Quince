@@ -846,7 +846,7 @@ static u32 pack_attributes(const Stat *s, const char *real, const u32 *list, u32
     if (common & 1) REF(*real ? leaf ? leaf + 1 : real : volume);
     if (common & 2) PUT(u32, s->dev);
     if (common & 4) PUT(u64, s->dev | 26ull << 32);
-    if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : 1);
+    if (common & 8) PUT(u32, type == S_DIR ? 2 : type == S_LNK ? 5 : type == 0020000 ? 4 : 1);
     if (common & 0x10) PUT(u32, 24);
     if (common & 0x20) PUT(u64, s->ino);
     if (common & 0x40) PUT(u64, s->ino);
