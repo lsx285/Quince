@@ -526,6 +526,28 @@ static Ret usage(u64 out)
     return ok(0);
 }
 
+enum { WORK_DESTROY = 2, WORK_NOTIFY, WORK_CREATE, WORK_JOIN, WORK_FLAGS = 9, WORK_NAME, WORK_LOAD, WORK_JOINABLE = 1 };
+
+static Ret work_interval(u32 op, u64 id, u64 arg)
+{
+    struct { u64 id; u32 port, flags; } *w = (void *)arg;
+    if (op == WORK_DESTROY || op == WORK_NOTIFY) return ok(0);
+    lock();
+    Entry *e = op == WORK_CREATE ? nullptr : entry_of(task, (u32)id);
+    const Port *p = e && e->port->kind == PORT_WORK ? e->port : nullptr;
+    i32 err = op == WORK_CREATE || p ? 0 : EINVAL;
+    if (op == WORK_CREATE) {
+        w->id = ++K->intervals;
+        if (w->flags & WORK_JOINABLE) w->port = give_right(task, port_new(PORT_WORK, 1ull << 32 | w->flags), RIGHT_SEND);
+    } else if (p && op == WORK_FLAGS) {
+        w->flags = (u32)p->object;
+    } else if (op != WORK_JOIN && op != WORK_NAME && op != WORK_LOAD) {
+        err = ENOTSUP;
+    }
+    unlock();
+    return op == WORK_JOIN && !id ? ok(0) : (Ret){.err = err};
+}
+
 Ret bsd_call(Cpu *c, u32 n, const u64 *a)
 {
     bool known = true;
@@ -680,6 +702,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         snprintf(path, sizeof path, "/.vol/%u/%llu", *(const u32 *)a[0], *(const u64 *)a[1]);
         return do_open(AT_FDCWD, path, (u32)a[2], 0);
     }
+    case 499: return work_interval((u32)a[0], a[1], a[2]);
     case 501: return path_open();
     case 502: return path_act(a);
     case 500: return file_random(a[0], a[1]);

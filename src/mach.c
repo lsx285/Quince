@@ -464,6 +464,8 @@ static u32 vm_call(Call *c, u32 id)
     return MIG_BAD_ID;
 }
 
+enum { TIME_CONSTRAINT = 2, NAP = 600000 };
+
 static u32 thread_call(Call *c, Thread *t, u32 id)
 {
     u32 a = arg32(c, 0);
@@ -504,7 +506,23 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
         put(c, w, words * 4);
         return 0;
     }
-    case 3616: case 3617: case 3613: return 0;
+    case 3617:
+        if (a != 1 && a != TIME_CONSTRAINT) return 0;
+        memset(t->period, 0, 16);
+        if (a == TIME_CONSTRAINT) memcpy(t->period, c->in + 8, min(arg32(c, 4), 4u) * 4);
+        if (t == self) SetThreadPriority(GetCurrentThread(), t->period[0] ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_NORMAL);
+        return 0;
+    case 3618: {
+        u32 words = a == TIME_CONSTRAINT ? 4 : 1, w[4] = {a == 1 && !t->period[0]};
+        if (!a || a > 9) return KERN_INVALID_ARGUMENT;
+        if (arg32(c, 4) < words) return KERN_INVALID_ARGUMENT;
+        if (words == 4) memcpy(w, t->period, 16);
+        put32(c, words);
+        put(c, w, words * 4);
+        put32(c, arg32(c, 8) || (words == 4 && !w[0]));
+        return 0;
+    }
+    case 3616: case 3613: return 0;
     }
     return MIG_BAD_ID;
 }
@@ -619,6 +637,7 @@ Msg *mig_call(Port *p, Msg *req)
         if (t) put_port(&c, t->self);
         err = t ? 0 : KERN_INVALID_ARGUMENT;
     }
+    else if (id == 4902) err = 0;
     else if (p->kind == PORT_THREAD) err = thread_call(&c, (Thread *)p->object, id);
     else if (p->kind == PORT_HOST) err = host_call(&c, p, id);
     else if (p->kind >= PORT_IOMAIN) err = iokit_call(&c, p, id);
@@ -868,8 +887,13 @@ u64 mach_trap(Cpu *c, u32 n, const u64 *a)
     }
     case 90: {
         u64 now = mach_time(), at = ticks_ns(a[0]);
-        if (at > now) Sleep((DWORD)((at - now) / 1000000));
-        while (mach_time() < at) _mm_pause();
+        if (at > now + NAP) {
+            lock();
+            i32 err = sleep_on(&self->period, self->period[0] ? at - NAP : at);
+            unlock();
+            if (err == EINTR) return KERN_ABORTED;
+        }
+        while (mach_time() < at) _tpause(0, __rdtsc() + 20000);
         return 0;
     }
     }

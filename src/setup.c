@@ -130,16 +130,16 @@ static void keep_programs(const wchar_t *root)
         L"usr\\libexec\\applekeystored", L"usr\\libexec\\init_data_protection", L"usr\\libexec\\systemstats_boot", L"usr\\libexec\\rootless-init",
         L"usr\\libexec\\prng_seedctl", L"usr\\libexec\\endpointsecurityd", L"usr\\libexec\\mobile_obliterator",
         L"usr\\libexec\\init_exclavekit", L"usr\\sbin\\BootCacheControl", L"private\\etc\\rc.netboot", L"System\\Library\\CoreServices\\rc.trampoline",
-        L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig"};
+        L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig", L"System\\Library\\Audio\\Plug-Ins\\HAL"};
     static const wchar_t *const daemons[] = {
         L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
         L"com.apple.coreservicesd", L"com.apple.bsd.dirhelper", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated",
         L"com.apple.configd", L"com.apple.containermanagerd.system", L"com.apple.FileCoordination", L"com.apple.iconservices.iconservicesagent", L"com.apple.iconservices.iconservicesd", L"com.apple.coreservices.appleevents", L"com.apple.coreservices.launchservicesd", L"com.apple.diskarbitrationd", L"com.apple.runningboardd",
-        L"com.apple.tccd.system", L"com.apple.xpc.roleaccountd", L"com.apple.WindowServer", L"com.apple.mDNSResponder", L"com.apple.mDNSResponderHelper"};
+        L"com.apple.tccd.system", L"com.apple.xpc.roleaccountd", L"com.apple.WindowServer", L"com.apple.mDNSResponder", L"com.apple.mDNSResponderHelper", L"com.apple.powerd", L"com.apple.audio.coreaudiod", L"com.apple.audio.AudioComponentRegistrar.daemon"};
     static const wchar_t *const agents[] = {
         L"com.apple.cfprefsd.xpc.agent", L"com.apple.containermanagerd", L"com.apple.coreservices.sharedfilelistd", L"com.apple.coreservices.uiagent", L"com.apple.csuseragent",
         L"com.apple.distnoted.xpc.agent", L"com.apple.fontd.useragent", L"com.apple.iconservices.iconservicesagent", L"com.apple.lsd", L"com.apple.nsurlsessiond", L"com.apple.pboard",
-        L"com.apple.pbs", L"com.apple.scopedbookmarkagent.xpc", L"com.apple.secd", L"com.apple.secinitd", L"com.apple.tccd", L"com.apple.trustd.agent"};
+        L"com.apple.pbs", L"com.apple.scopedbookmarkagent.xpc", L"com.apple.secd", L"com.apple.secinitd", L"com.apple.tccd", L"com.apple.trustd.agent", L"com.apple.audio.AudioComponentRegistrar"};
     wchar_t path[1024];
     for (u32 i = 0; i < countof(boot); i++) {
         swprintf(path, countof(path), L"%ls\\%ls", root, boot[i]);

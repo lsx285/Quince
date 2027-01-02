@@ -120,6 +120,18 @@ void interrupt(Thread *t)
     release(t);
 }
 
+static NTSTATUS wait_until(HANDLE event, u64 deadline)
+{
+    static thread_local HANDLE timer;
+    u64 now = mach_time();
+    LARGE_INTEGER wait = {.QuadPart = deadline > now ? -(i64)((deadline - now + 99) / 100) : 0};
+    if (!wait.QuadPart || deadline - now > 1000000000) return NtWaitForSingleObject(event, FALSE, &wait);
+    if (!timer && !(timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS))) die("cannot create a timer (%lu)", GetLastError());
+    SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE);
+    DWORD r = WaitForMultipleObjects(2, (HANDLE[]){event, timer}, FALSE, INFINITE);
+    return r == WAIT_OBJECT_0 ? 0 : STATUS_TIMEOUT;
+}
+
 i32 sleep_on(const void *chan, u64 deadline)
 {
     Thread *t = self, **slot = channel(chan);
@@ -135,13 +147,7 @@ i32 sleep_on(const void *chan, u64 deadline)
     }
     HANDLE event = event_of(t);
     unlock();
-    LARGE_INTEGER wait, *timeout = nullptr;
-    if (deadline != FOREVER) {
-        u64 now = mach_time();
-        wait.QuadPart = deadline > now ? -(i64)((deadline - now + 99) / 100) : 0;
-        timeout = &wait;
-    }
-    NTSTATUS st = NtWaitForSingleObject(event, FALSE, timeout);
+    NTSTATUS st = deadline == FOREVER ? NtWaitForSingleObject(event, FALSE, nullptr) : wait_until(event, deadline);
     lock();
     i32 err = 0;
     if (st == STATUS_TIMEOUT) {

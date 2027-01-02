@@ -12,7 +12,7 @@ enum {
     DESC_PORT = 0, DESC_OOL, DESC_OOL_PORTS, DESC_OOL_VOLATILE, DESC_GUARDED,
     NOTE_PORT_DELETED = 65, NOTE_SEND_POSSIBLE, NOTE_DESTROYED = 69, NOTE_NO_SENDERS, NOTE_SEND_ONCE, NOTE_DEAD_NAME,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT, PORT_SURFACES, PORT_SURFACE };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_WORK, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT, PORT_SURFACES, PORT_SURFACE };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -135,6 +135,7 @@ struct Thread {
     Port *self, *reply, *special[8];
     u64 tid, pthread, queue, stack;
     u32 sigmask, sigpend, port, wintid, slot, suspended;
+    u32 period[4];
     bool interrupted, active, used, step, calling, restated;
     u32 trap, trap_signal, forward;
     u64 trap_code[2];
@@ -186,6 +187,8 @@ typedef struct {
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
     HANDLE net;
+    u64 intervals;
+    struct Ring *audio;
     bool stopping;
     Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[16];
     struct Memory *hid_memory;

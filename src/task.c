@@ -720,6 +720,7 @@ void server_main(const wchar_t *dir)
     open_log();
     describe_network();
     net_start();
+    audio_start();
     clear_shm();
     task->traced = trace = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);
     CloseHandle(CreateThread(nullptr, 0, boot, nullptr, 0, nullptr));
