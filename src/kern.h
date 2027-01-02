@@ -5,7 +5,7 @@
 #define KERNEL_SIZE (4ull << 30)
 #define FOREVER (~0ull)
 
-enum { NAMES = 64, CHANNELS = 1024, THREADS = 16384 };
+enum { NAMES = 64, CHANNELS = 1024, THREADS = 16384, PTYS = 64 };
 enum {
     RIGHT_SEND = 1 << 16, RIGHT_RECEIVE = 1 << 17, RIGHT_ONCE = 1 << 18, RIGHT_SET = 1 << 19, RIGHT_DEAD = 1 << 20,
     MOVE_RECEIVE = 16, MOVE_SEND, MOVE_ONCE, COPY_SEND, MAKE_SEND, MAKE_ONCE,
@@ -27,6 +27,7 @@ typedef struct Entry Entry;
 typedef struct File File;
 typedef struct FileLock FileLock;
 typedef struct Sock Sock;
+typedef struct Pty Pty;
 typedef struct Note Note;
 typedef struct Kq Kq;
 typedef struct Link Link;
@@ -186,6 +187,7 @@ typedef struct {
     char boot_id[37];
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
+    Pty *ptys[PTYS];
     struct Lock **locks;
     struct Surface *surfaces;
     u32 surface_id;
@@ -346,8 +348,25 @@ struct Sock {
     u32 npending, backlog;
     Chunk *head, *tail;
     Note *notes;
+    Pty *pty;
+    bool lines;
     u64 ino;
     char name[108];
+};
+
+typedef struct {
+    u64 in, out, control, local;
+    u8 cc[20];
+    u64 speed[2];
+} Termios;
+
+struct Pty {
+    Sock *master, *slave;
+    u32 index, uid, session, group, nline;
+    bool unlocked;
+    u16 size[4];
+    Termios set;
+    u8 line[1024];
 };
 
 enum : u32 { NOTE_EXEC = 0x20000000, NOTE_FORK = 0x40000000, NOTE_EXIT = 0x80000000 };

@@ -223,14 +223,14 @@ static u32 device_kind(const char *real)
     if (!strcmp(real, "null") || !strcmp(real, "fsevents")) return F_NULL;
     if (!strcmp(real, "zero")) return F_ZERO;
     if (!strcmp(real, "random") || !strcmp(real, "urandom")) return F_RANDOM;
-    if (!strcmp(real, "tty") || !strcmp(real, "ttys000")) return F_TTY;
+    if (tty_name(real)) return F_TTY;
     if (!strcmp(real, "console")) return F_CONSOLE;
     return ~0u;
 }
 
 static void device_stat(u32 kind, Stat *s)
 {
-    static const u32 rdev[] = {[F_TTY] = 0x10000000, [F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000, [F_CONSOLE] = 0};
+    static const u32 rdev[] = {[F_NULL] = 0x3000002, [F_ZERO] = 0x3000003, [F_RANDOM] = 0x11000000, [F_CONSOLE] = 0};
     *s = (Stat){.ino = 300 + kind, .mode = 0020666, .nlink = 1};
     if (kind == F_PIPE) s->mode = 0010600;
     else if (kind == F_SOCKET) s->mode = 0140666;
@@ -241,6 +241,7 @@ static i32 stat_real(const char *real, Stat *s)
 {
     i32 err;
     u32 kind = device_kind(real);
+    if (kind == F_TTY) return tty_stat(real + 4, nullptr, s);
     if (kind != ~0u) {
         device_stat(kind, s);
         return 0;
@@ -267,6 +268,7 @@ static i32 stat_file(File *f, Stat *s)
         s->dev = device_of(f->path);
         return err;
     }
+    if (f->kind == F_TTY) return tty_stat(nullptr, f->obj, s);
     device_stat(f->kind, s);
     return 0;
 }
@@ -305,9 +307,7 @@ Ret do_open(i32 dir, const char *path, u32 flags, u32 mode)
     }
     File *f;
     if (kind == F_TTY) {
-        HANDLE h = CreateFileW(acc ? L"CONOUT$" : L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return fail(ENXIO);
-        f = file_new(h, F_TTY, flags, real, nullptr);
+        if (!(f = tty_open(real + 4, flags, &err))) return fail(err);
     } else if (kind != ~0u) {
         f = file_new(nullptr, kind, flags, real, nullptr);
     } else {
@@ -363,6 +363,7 @@ static Ret rw(i32 fd, void *buf, u64 n, const i64 *at, bool write)
         return ok(write ? n : 0);
     }
     vm_touch(buf, n);
+    if (f->kind == F_TTY) return write ? tty_write(f, buf, n) : tty_read(f, buf, n);
     if (f->kind != F_FILE) return write ? sock_write(f, buf, n, 0) : sock_read(f, buf, n, 0);
     HANDLE h = f->h;
     LARGE_INTEGER off, *po = nullptr;
@@ -460,6 +461,36 @@ static void skip_entry(File *f)
     f->cookie++;
 }
 
+static u32 put_entry(u64 at, u64 ino, u64 next, const char *name, u32 len, u8 type)
+{
+    struct { u64 ino, next; u16 rec, len; u8 type; } head = {ino, next, (u16)((21 + len + 1 + 7) & ~7u), (u16)len, type};
+    memset((void *)at, 0, head.rec);
+    memcpy((void *)at, &head, 21);
+    memcpy((u8 *)at + 21, name, len);
+    return head.rec;
+}
+
+static bool next_device(File *f, char *name)
+{
+    static const char *const fixed[] = {".", "..", "null", "zero", "random", "urandom", "console", "ptmx", "tty"};
+    u64 i = f->cookie;
+    while (i >= countof(fixed) && i < countof(fixed) + PTYS && !K->ptys[i - countof(fixed)]) i++;
+    f->cookie = i;
+    f->dir_end = i == countof(fixed) + PTYS;
+    if (i < countof(fixed)) strcpy(name, fixed[i]);
+    else if (!f->dir_end) snprintf(name, 16, "ttys%03u", (u32)(i - countof(fixed)));
+    return !f->dir_end;
+}
+
+static Ret read_devices(File *f, u64 buf, u64 size)
+{
+    u64 n = 0, limit = size >= 1024 ? size - 4 : size;
+    for (char name[16]; next_device(f, name) && n + 40 <= limit; f->cookie++)
+        n += put_entry(buf + n, 300 + f->cookie, f->cookie + 1, name, (u32)strlen(name), *name == '.' ? 4 : 2);
+    if (size >= 1024) *(u32 *)(buf + size - 4) = f->dir_end;
+    return ok(n);
+}
+
 static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
 {
     File *f = file_get(fd);
@@ -467,23 +498,16 @@ static Ret read_dir(i32 fd, u64 buf, u64 size, u64 *base)
     if (f->kind != F_DIR) return fail(ENOTDIR);
     u64 limit = size >= 1024 ? size - 4 : size, n = 0;
     if (base) *base = f->cookie;
+    if (!strcmp(f->path, "dev")) return read_devices(f, buf, size);
     while (next_entry(f)) {
         const u8 *e = f->dir + f->dir_pos;
         char name[800];
         u32 len = from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name), rec = (21 + len + 1 + 7) & ~7u;
         if (n + rec > limit) break;
-        u8 *d = (u8 *)buf + n;
         u32 attrs = rd32(e + 56), tag = rd32(e + 64);
         u64 ino = vfs_inode(rd64(e + 72));
-        memset(d, 0, rec);
         skip_entry(f);
-        memcpy(d, &ino, 8);
-        memcpy(d + 8, &f->cookie, 8);
-        memcpy(d + 16, &(u16){(u16)rec}, 2);
-        memcpy(d + 18, &(u16){(u16)len}, 2);
-        d[20] = attrs & FILE_ATTRIBUTE_REPARSE_POINT && tag == 0xA000001D ? 10 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8;
-        memcpy(d + 21, name, len);
-        n += rec;
+        n += put_entry(buf + n, ino, f->cookie, name, len, attrs & FILE_ATTRIBUTE_REPARSE_POINT && tag == 0xA000001D ? 10 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 4 : 8);
     }
     if (size >= 1024) *(u32 *)(buf + size - 4) = f->dir_end;
     return ok(n);
@@ -759,26 +783,20 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
         return ok(0);
     }
     if ((cmd >> 8 & 0xFF) == 's' && !strcmp(f->path, "fsevents")) return ok(0);
-    if (f->kind != F_TTY && cmd != 0x8004667E && cmd != 0x20006601 && cmd != 0x20006602 && cmd != 0x800C6502) return fail(ENOTTY);
     switch (cmd) {
-    case 0x40087468: {
-        CONSOLE_SCREEN_BUFFER_INFO i;
-        u16 w[4] = {25, 80};
-        if (GetConsoleScreenBufferInfo(f->h, &i)) w[0] = (u16)(i.srWindow.Bottom - i.srWindow.Top + 1), w[1] = (u16)(i.srWindow.Right - i.srWindow.Left + 1);
-        memcpy((void *)arg, w, 8);
+    case 0x20006601: case 0x20006602: case 0x800C6502: return ok(0);
+    case 0x4004667F: {
+        i64 n;
+        bool eof;
+        lock();
+        file_ready(f, false, &n, &eof);
+        unlock();
+        *(u32 *)arg = (u32)n;
         return ok(0);
     }
-    case 0x40487413: {
-        u64 t[9] = {0x2B02, 3, 0x4B00, 0x5CB, 0x7F17150304000400ull, 0, 0, 38400, 38400};
-        memcpy((void *)arg, t, 72);
-        return ok(0);
-    }
-    case 0x80487414: case 0x80487415: case 0x80487416: case 0x20006601: case 0x20006602: case 0x800C6502: return ok(0);
     case 0x8004667E: f->flags = *(u32 *)arg ? f->flags | O_NONBLOCK : f->flags & ~O_NONBLOCK; return ok(0);
-    case 0x40047477: *(u32 *)arg = task->pid; return ok(0);
-    case 0x80047476: return ok(0);
     }
-    return fail(ENOTTY);
+    return f->kind == F_TTY ? tty_control(f, cmd, arg) : fail(ENOTTY);
 }
 
 static u32 entry_count(const char *real)
@@ -965,10 +983,11 @@ static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size, u32 opts)
     if (!f) return fail(EBADF);
     if (f->kind != F_DIR) return fail(ENOTDIR);
     u64 count = 0, n = 0;
-    while (next_entry(f)) {
+    char real[1900], name[800];
+    bool devices = !strcmp(f->path, "dev");
+    while (devices ? next_device(f, name) : next_entry(f)) {
         const u8 *e = f->dir + f->dir_pos;
-        char real[1900], name[800];
-        name[from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name - 1)] = 0;
+        if (!devices) name[from_wide((const wchar_t *)(e + 80), rd32(e + 60) / 2, name, sizeof name - 1)] = 0;
         snprintf(real, sizeof real, "%s%s%s", f->path, *f->path ? "/" : "", name);
         Stat s;
         u8 tmp[4096];
@@ -981,7 +1000,8 @@ static Ret bulk_attributes(i32 fd, const u32 *list, u64 buf, u64 size, u32 opts)
             n += full;
             count++;
         }
-        skip_entry(f);
+        if (devices) f->cookie++;
+        else skip_entry(f);
     }
     return ok(count);
 }

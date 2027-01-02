@@ -64,6 +64,19 @@ Ret sock_read(File *f, void *buf, u64 n, u32 flags);
 Ret sock_write(File *f, const void *buf, u64 n, u32 flags);
 Ret sock_call(u32 n, const u64 *a, bool *known);
 u64 sock_space(const Sock *s, bool *eof);
+void sock_push(Sock *to, const void *buf, u64 n);
+void sock_wake(Sock *s);
+void sock_flush(Sock *s);
+void sock_shut(Sock *s);
+
+bool tty_name(const char *name);
+File *tty_open(const char *name, u32 flags, i32 *err);
+bool tty_close(Sock *s);
+void tty_leave(const Task *t);
+i32 tty_stat(const char *name, const Sock *s, Stat *out);
+Ret tty_read(File *f, void *buf, u64 n);
+Ret tty_write(File *f, const u8 *buf, u64 n);
+Ret tty_control(File *f, u32 cmd, u64 arg);
 
 Ret event_call(Cpu *c, u32 n, const u64 *a, bool *known);
 void kq_close(Kq *q);

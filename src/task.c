@@ -45,6 +45,7 @@ _Noreturn void task_exit(u32 status)
 {
     lock();
     NtTerminateProcess(nullptr, 0);
+    tty_leave(task);
     task_cleanup(task, status);
     unlock();
     TerminateProcess(GetCurrentProcess(), status);

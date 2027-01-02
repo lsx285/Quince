@@ -82,11 +82,22 @@ static void shut(Sock *s)
     note_detach_all(&s->notes);
 }
 
-void sock_close(Sock *s)
+void sock_shut(Sock *s)
 {
-    if (--s->users) return;
     shut(s);
     sock_unref(s);
+}
+
+void sock_close(Sock *s)
+{
+    if (--s->users || (s->pty && !tty_close(s))) return;
+    sock_shut(s);
+}
+
+void sock_wake(Sock *s)
+{
+    wake_all(s);
+    fire(s, -1);
 }
 
 static bool at_end(const Sock *s) { return s->shut_read || !s->peer || s->peer->closed || s->peer->shut_write; }
@@ -94,12 +105,13 @@ static bool at_end(const Sock *s) { return s->shut_read || !s->peer || s->peer->
 static i32 push(Sock *to, const void *buf, u64 n, File **files, u32 nfiles)
 {
     Chunk *t = to->tail;
-    if (to->type != SOCK_DGRAM && !nfiles && t && t->cap - t->at - t->len >= n) {
+    bool apart = to->type == SOCK_DGRAM || to->lines;
+    if (!apart && !nfiles && t && t->cap - t->at - t->len >= n) {
         memcpy(t->data + t->at + t->len, buf, n);
         t->len += (u32)n;
     } else {
         u32 cap = (u32)max(n, 4096 - sizeof(Chunk));
-        if (to->type == SOCK_DGRAM) cap = (u32)n;
+        if (apart) cap = (u32)n;
         Chunk *c = kalloc(sizeof *c + cap);
         c->cap = cap;
         c->len = (u32)n;
@@ -122,6 +134,16 @@ static void pop(Sock *s)
     s->head = c->next;
     if (!s->head) s->tail = nullptr;
     chunk_free(c);
+}
+
+void sock_push(Sock *to, const void *buf, u64 n) { push(to, buf, n, nullptr, 0); }
+
+void sock_flush(Sock *s)
+{
+    while (s->head) pop(s);
+    s->queued = 0;
+    wake_all(&s->queued);
+    if (s->peer) fire(s->peer, -2);
 }
 
 static i32 wait_data(Sock *s, bool block)
@@ -156,7 +178,7 @@ static u64 take(Sock *s, u8 *buf, u64 n, bool peek)
             if (s->type == SOCK_DGRAM) s->queued -= c->len;
             if (!c->len || s->type == SOCK_DGRAM) pop(s);
         }
-        if (s->type == SOCK_DGRAM) break;
+        if (s->type == SOCK_DGRAM || s->lines) break;
     }
     if (got && !peek) {
         wake_all(&s->queued);
