@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,25 @@ static void *fill(void *arg)
         n += k;
     }
     shutdown(fd, SHUT_WR);
+    return 0;
+}
+
+static void *churn(void *arg)
+{
+    struct sockaddr_in a = *(struct sockaddr_in *)arg;
+    char buf[4096] = {};
+    for (int i = 0; i < 2000; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        if (!connect(c, (void *)&a, sizeof a)) send(c, buf, sizeof buf, 0), i & 1 ? shutdown(c, SHUT_WR) : 0;
+        close(c);
+    }
+    return 0;
+}
+
+static void *greet(void *arg)
+{
+    char buf[4096];
+    for (int s; (s = accept(*(int *)arg, 0, 0)) >= 0; close(s)) read(s, buf, 100), send(s, buf, sizeof buf, 0);
     return 0;
 }
 
@@ -119,6 +139,15 @@ int main(void)
     CHECK(!connect(c, (void *)&x, sizeof x));
     n = sizeof y;
     CHECK((s = accept(l, (void *)&y, &n)) >= 0 && y.sin6_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&y.sin6_addr));
+    signal(SIGPIPE, SIG_IGN);
+    int busy = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in many = local(0);
+    n = sizeof many;
+    CHECK(!bind(busy, (void *)&many, sizeof many) && !listen(busy, 128) && !getsockname(busy, (void *)&many, &n));
+    pthread_t threads[8], host;
+    pthread_create(&host, 0, greet, &busy);
+    for (int i = 0; i < 8; i++) pthread_create(&threads[i], 0, churn, &many);
+    for (int i = 0; i < 8; i++) pthread_join(threads[i], 0);
     printf("net: %d bad\n", bad);
     return bad;
 }

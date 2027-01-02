@@ -49,7 +49,7 @@ static void chunk_free(Chunk *c)
     kfree(c, sizeof *c + c->cap);
 }
 
-static void sock_unref(Sock *s)
+void sock_unref(Sock *s)
 {
     if (!--s->refs) kfree(s, sizeof *s);
 }

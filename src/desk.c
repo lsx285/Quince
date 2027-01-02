@@ -1,14 +1,18 @@
 #include "file.h"
 #include "desk.h"
+#include <shellapi.h>
+#include <shlobj.h>
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "advapi32")
+#pragma comment(lib, "shell32")
 
-enum { ORDERS = 64 };
+enum { ORDERS = 64, SHOWS = 8 };
 
 typedef struct Desk {
-    u32 count, head, tail;
+    u32 count, head, tail, shown, shows;
+    DeskShow show[SHOWS];
     u32 surface[DESK_ROOM];
     DeskWindow list[DESK_ROOM];
     DeskOrder orders[ORDERS];
@@ -45,6 +49,14 @@ void desk_write(const void *buf, u64 n)
         memcpy(&c, buf, sizeof c);
         lock();
         desk()->cursor = c;
+        unlock();
+        SetEvent(frame_event(DESKTOP));
+        return;
+    }
+    if (n == sizeof(DeskShow)) {
+        lock();
+        Desk *d = desk();
+        if (d->shows - d->shown < SHOWS) memcpy(&d->show[d->shows++ % SHOWS], buf, n);
         unlock();
         SetEvent(frame_event(DESKTOP));
         return;
@@ -303,6 +315,45 @@ static void shape(const DeskCursor *c)
     if (old) DestroyCursor(old);
 }
 
+static void show_item(const DeskShow *s)
+{
+    wchar_t w[1024];
+    i32 err;
+    if (s->link) {
+        MultiByteToWideChar(CP_UTF8, 0, s->path, -1, w, countof(w));
+        if (!_wcsnicmp(w, L"http:", 5) || !_wcsnicmp(w, L"https:", 6) || !_wcsnicmp(w, L"mailto:", 7)) ShellExecuteW(nullptr, nullptr, w, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    HANDLE h = vfs_open(s->path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_OPEN, 0, 0, &err);
+    if (!h) return;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD n = GetFinalPathNameByHandleW(h, w, countof(w), VOLUME_NAME_DOS);
+    bool folder = GetFileInformationByHandle(h, &info) && info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    CloseHandle(h);
+    if (n < 4 || n >= countof(w)) return;
+    if (folder && !s->reveal) {
+        ShellExecuteW(nullptr, L"explore", w + 4, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    LPITEMIDLIST item = ILCreateFromPathW(w + 4);
+    if (item) SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+    ILFree(item);
+}
+
+static void show_items(void)
+{
+    for (;;) {
+        DeskShow s;
+        lock();
+        Desk *d = desk();
+        bool more = d->shown != d->shows;
+        if (more) s = d->show[d->shown++ % SHOWS];
+        unlock();
+        if (!more) return;
+        show_item(&s);
+    }
+}
+
 static void refresh(void)
 {
     static DeskCursor c;
@@ -371,6 +422,7 @@ void desk_main(const wchar_t *dir)
     screen_width = GetSystemMetrics(SM_CXSCREEN), screen_height = GetSystemMetrics(SM_CYSCREEN);
     vfs_init(dir);
     kernel_open();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     HKEY themes;
     LSTATUS e = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, nullptr, 0, KEY_READ, nullptr, &themes, nullptr);
     if (e) die("cannot read the Windows theme (%ld)", e);
@@ -382,7 +434,7 @@ void desk_main(const wchar_t *dir)
     for (;;) {
         u32 r = MsgWaitForMultipleObjects(countof(wait), wait, FALSE, INFINITE, QS_ALLINPUT);
         if (r == WAIT_OBJECT_0 + 1) return;
-        if (r == WAIT_OBJECT_0) refresh();
+        if (r == WAIT_OBJECT_0) refresh(), show_items();
         if (r == WAIT_OBJECT_0 + 2) send_theme(themes, wait[2]);
         for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
             TranslateMessage(&m);

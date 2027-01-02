@@ -69,6 +69,7 @@ void sock_push(Sock *to, const void *buf, u64 n);
 void sock_wake(Sock *s);
 void sock_flush(Sock *s);
 void sock_shut(Sock *s);
+void sock_unref(Sock *s);
 u64 sock_take(Sock *s, u8 *buf, u64 n, bool peek);
 void sock_pend(Sock *l, Sock *s);
 

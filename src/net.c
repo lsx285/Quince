@@ -153,6 +153,7 @@ static void settle(Net *n)
     }
     if (n->receiving || n->sending) return;
     if (n->next != INVALID_SOCKET) closesocket(n->next);
+    p->net = nullptr;
     sock_shut(p);
     free(n);
 }
@@ -338,8 +339,10 @@ static DWORD WINAPI serve(void *arg)
                 c->done = true;
                 wake_all(c);
             } else if (e[i].lpCompletionKey == KICK) {
-                ((Sock *)what)->kicked = false;
-                if (((Sock *)what)->net) settle(((Sock *)what)->net);
+                Sock *p = what;
+                p->kicked = false;
+                if (p->net) settle(p->net);
+                sock_unref(p);
             } else completed((Net *)e[i].lpCompletionKey, what);
         }
         unlock();
@@ -376,7 +379,7 @@ static void post(ULONG_PTR key, void *what)
 
 void net_kick(Sock *p)
 {
-    if (!p->kicked) p->kicked = true, post(KICK, p);
+    if (!p->kicked) p->kicked = true, p->refs++, post(KICK, p);
 }
 
 static i32 call(Sock *s, u32 op, u32 level, u32 name, void *data, u32 *size)

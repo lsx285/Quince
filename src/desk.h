@@ -23,6 +23,11 @@ typedef struct {
 } DeskCursor;
 
 typedef struct {
+    uint32_t link, reveal;
+    char path[1024];
+} DeskShow;
+
+typedef struct {
     uint32_t kind, id;
     int32_t x, y, width, height;
 } DeskOrder;
