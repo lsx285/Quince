@@ -90,5 +90,6 @@ Ret kq_change(Kq *q, const u64 *changes, u32 n, u32 size, u64 out, u32 nout, u32
 
 Ret sync_call(u32 n, const u64 *a, bool *known);
 Ret signal_call(Cpu *c, u32 n, const u64 *a, bool *known);
+Ret do_ptrace(u32 op, u32 pid, u64 at, u32 data);
 Ret task_call(Cpu *c, u32 n, const u64 *a, bool *known);
 _Noreturn void task_exit(u32 status);

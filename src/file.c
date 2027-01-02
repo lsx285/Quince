@@ -14,9 +14,12 @@ enum { INFO_BASIC = 4, INFO_POSITION = 14, INFO_EOF = 20, INFO_ID_FULL_DIR = 38,
 
 static thread_local File *held[FDS_PASSED + 16];
 static thread_local u32 nheld;
+static thread_local char *thread_dir;
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
+
+const char *work_dir(void) { return thread_dir ? thread_dir : task->cwd; }
 
 File *file_get(i32 fd)
 {
@@ -174,7 +177,7 @@ i32 path_at(i32 dir, const char *path, bool follow, char *real)
     char full[4096];
     if (*path == '/') return vfs_real(path, follow, real, 1024);
     if (!*path) return ENOENT;
-    const char *base = task->cwd;
+    const char *base = work_dir();
     if (dir != AT_FDCWD) {
         File *f = file_get(dir);
         if (!f) return EBADF;
@@ -1042,15 +1045,32 @@ static Ret make_pipe(void)
     return b < 0 ? fail(EMFILE) : (Ret){.v0 = (u64)a, .v1 = (u64)b};
 }
 
+static i32 find_dir(const char *path, char *real)
+{
+    Stat s;
+    i32 err = stat_path(AT_FDCWD, path, true, &s);
+    if (err) return err;
+    if ((s.mode & S_FMT) != S_DIR) return ENOTDIR;
+    path_at(AT_FDCWD, path, true, real);
+    return 0;
+}
+
 Ret change_dir(const char *path)
 {
     char real[1024];
-    Stat s;
-    i32 err = stat_path(AT_FDCWD, path, true, &s);
+    i32 err = find_dir(path, real);
     if (err) return fail(err);
-    if ((s.mode & S_FMT) != S_DIR) return fail(ENOTDIR);
-    path_at(AT_FDCWD, path, true, real);
     strcpy(task->cwd, real);
+    return ok(0);
+}
+
+static Ret change_thread_dir(const char *path)
+{
+    char real[1024];
+    i32 err = path ? find_dir(path, real) : 0;
+    if (err) return fail(err);
+    free(thread_dir);
+    thread_dir = path ? _strdup(real) : nullptr;
     return ok(0);
 }
 
@@ -1144,6 +1164,10 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 472: return remove_path(fd, p1, a[2] & 0x80);
     case 12: return change_dir(p0);
     case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(task->cwd, f->path); return ok(0);
+    case 348: return change_thread_dir(p0);
+    case 349:
+        if (fd == -1) return change_thread_dir(nullptr);
+        return (f = file_get(fd)) ? change_thread_dir(f->path) : fail(EBADF);
     case 15: mode = (u32)a[1]; return on_path(AT_FDCWD, p0, true, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 467: mode = (u32)a[2]; return on_path(fd, p1, !(a[3] & AT_NOFOLLOW), FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, mode_fn, &mode);
     case 124: return (f = file_get(fd)) ? set_mode(f->h, (u32)a[1]) : fail(EBADF);

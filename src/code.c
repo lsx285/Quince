@@ -20,6 +20,7 @@ static u32 link_count, link_cap;
 static u8 pages[TABLE_END / PAGE / 8];
 static u8 *const tagged = (u8 *)(CODE_BASE + TABLE_END);
 static u64 page_lo = ~0ull, page_hi;
+static volatile u32 epoch;
 
 static i32 *slot(u64 pc) { return (i32 *)(CODE_BASE + pc); }
 
@@ -105,24 +106,35 @@ void jit_flush(u64 from, u64 to)
     }
     for (u32 i = 0; i < link_count; i++)
         if (links[i].target / PAGE >= a && links[i].target / PAGE < e) jit_patch(links[i].from, links[i].stub);
+    epoch++;
     ReleaseSRWLockExclusive(&lock);
+}
+
+static bool stale(Cpu *c)
+{
+    if (c->epoch == epoch) return false;
+    c->epoch = epoch;
+    u8 *calls = (u8 *)c->host_at + FRAME;
+    memset(calls, 0, (u64)((u8 *)c->host_sp - calls));
+    return true;
 }
 
 static u8 *resume(Cpu *c)
 {
     for (;;) {
         if (c->stop || c->irq) cpu_event(c);
+        stale(c);
         u8 *host = jit_find(c->pc);
         if (host) return host;
-        cpu_step(c);
+        cpu_try(c);
     }
 }
 
 static u8 *on_step(Cpu *c)
 {
     u64 next = c->pc + 4;
-    cpu_step(c);
-    return !c->stop && c->pc == next ? nullptr : resume(c);
+    cpu_try(c);
+    return !c->stop && c->pc == next && !stale(c) ? nullptr : resume(c);
 }
 
 static void retranslate(u64 pc)
@@ -143,7 +155,7 @@ static void retranslate(u64 pc)
 
 static u8 *on_retry(Cpu *c)
 {
-    cpu_step(c);
+    cpu_try(c);
     return resume(c);
 }
 
@@ -152,14 +164,14 @@ static u8 *on_svc(Cpu *c)
     u64 next = c->pc;
     c->stop = STOP_SVC;
     cpu_event(c);
-    return c->pc == next ? nullptr : resume(c);
+    return c->pc == next && !stale(c) ? nullptr : resume(c);
 }
 
 static u8 *on_poll(Cpu *c)
 {
     u64 next = c->pc;
     cpu_event(c);
-    return c->pc == next ? nullptr : resume(c);
+    return c->pc == next && !stale(c) ? nullptr : resume(c);
 }
 
 static u8 *on_link(Cpu *c)
@@ -195,6 +207,8 @@ void jit_run(Cpu *c)
     memset(top, 0, 1024);
     c->host_sp = (void *)(((u64)top + 256) & ~15ull);
     c->host_limit = (u8 *)c->host_sp - RETURNS;
+    c->host_at = (u8 *)c->host_sp - FRAME;
+    c->epoch = epoch;
     jit_constants(c);
     ((void (*)(Cpu *, u8 *))thunks[T_ENTER])(c, resume(c));
     __builtin_unreachable();

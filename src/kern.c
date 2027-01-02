@@ -314,7 +314,7 @@ Task *task_new(Task *parent)
         t->cred = parent->cred;
         t->log = parent->log;
         t->traced = parent->traced;
-        memcpy(t->cwd, parent->cwd, sizeof t->cwd);
+        strcpy(t->cwd, parent == task ? work_dir() : parent->cwd);
         memcpy(t->login, parent->login, sizeof t->login);
         set_port(&t->special[4], parent->special[4]);
         for (u32 i = 0; i < countof(t->registered); i++) set_port(&t->registered[i], parent->registered[i]);
@@ -336,6 +336,8 @@ void task_cleanup(Task *t, u32 status)
     if (K->console == t) K->console = nullptr;
     sync_forget(t);
     remote_end(t);
+    tracer_gone(t);
+    handlers_free(t);
     if (t->controller) {
         thread_drop(t->controller);
         t->controller = nullptr;

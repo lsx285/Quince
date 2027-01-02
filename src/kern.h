@@ -16,7 +16,7 @@ enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PO
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
-    KERN_TERMINATED = 37, KERN_NOT_SUPPORTED = 46, KERN_OPERATION_TIMED_OUT = 49, MIG_BAD_ID = -303,
+    KERN_TERMINATED = 37, KERN_NOT_SUPPORTED = 46, KERN_OPERATION_TIMED_OUT = 49, MIG_BAD_ID = -303, SEND_INVALID_DEST = 0x10000003,
 };
 
 typedef struct Task Task;
@@ -68,6 +68,11 @@ typedef struct {
 } Action;
 
 typedef struct {
+    Port *port;
+    u32 behavior, flavor;
+} Handler;
+
+typedef struct {
     File *f;
     bool cloexec;
 } Fd;
@@ -99,10 +104,12 @@ struct Task {
     Thread *threads;
     Port *registered[3];
     u64 dyld_info, start;
-    u64 exc_ports[16][2];
+    Handler exc[16];
+    Task *tracer, *real_parent;
+    u32 suspends;
     Action act[33];
     u32 sigpend, umask, io_policy[IO_POLICIES];
-    bool dying, stopped, traced, client, watched;
+    bool dying, stopped, traced, client, watched, sigexc;
     Fd *fds;
     u32 nfds;
     HANDLE log;
@@ -127,7 +134,9 @@ struct Thread {
     Port *self, *reply, *special[8];
     u64 tid, pthread, queue, stack;
     u32 sigmask, sigpend, port, wintid, slot, suspended;
-    bool interrupted, active, used;
+    bool interrupted, active, used, step, calling, restated;
+    u32 trap, trap_signal, forward;
+    u64 trap_code[2];
     u32 io_policy[IO_POLICIES];
     u8 work;
     u32 work_flags, saved_mask;
@@ -294,7 +303,6 @@ i32 request_notice(Task *t, u32 name, u32 id, u32 sync, Port *to, Port **previou
 void run(Cpu *c);
 void dump(const Cpu *c);
 void watch_crashes(void);
-void guest_trap(Cpu *c, u64 at);
 const char *call_name(u32 n);
 void prepare(const wchar_t *dir);
 void stop_main(const wchar_t *dir);
@@ -377,6 +385,15 @@ void pool_kick(Task *t);
 void pool_exit(Thread *t);
 void signal_task(Task *t, u32 sig, Thread *to);
 void signal_fault(u32 sig);
+const char *work_dir(void);
+bool on_hold(const Thread *t);
+void hold(void);
+void trap_set(u32 exc, u64 code, u64 sub, u32 sig);
+void trap_raise(void);
+u32 trap_stop(u32 sig);
+void handlers_free(Task *t);
+bool trace_over(Task *t);
+void tracer_gone(Task *t);
 bool signal_due(const Thread *t);
 void signal_deliver(Cpu *c);
 void sync_forget(Task *t);

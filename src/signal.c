@@ -8,7 +8,11 @@ static const u32 ignored = BIT(16) | BIT(19) | BIT(20) | BIT(23) | BIT(28) | BIT
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
 
-static u32 due(const Thread *t) { return (t->task->sigpend | t->sigpend) & ~t->sigmask; }
+static u32 due(const Thread *t)
+{
+    u32 set = (t->task->sigpend | t->sigpend) & ~t->sigmask;
+    return on_hold(t) ? set & BIT(SIGKILL) : set;
+}
 
 bool signal_due(const Thread *t) { return due(t); }
 
@@ -92,7 +96,7 @@ void signal_deliver(Cpu *c)
     for (;;) {
         lock();
         Task *t = task;
-        while (t->stopped && !(t->sigpend & BIT(SIGKILL))) sleep_on(&t->stopped, mach_time() + 1000000000);
+        hold();
         u32 set = due(self);
         if (!set) {
             unlock();
@@ -101,6 +105,10 @@ void signal_deliver(Cpu *c)
         u32 sig = set & BIT(SIGKILL) ? SIGKILL : _tzcnt_u32(set) + 1;
         t->sigpend &= ~BIT(sig);
         self->sigpend &= ~BIT(sig);
+        if (t->tracer && sig != SIGKILL && !(sig = trap_stop(sig))) {
+            unlock();
+            continue;
+        }
         Action a = t->act[sig];
         u32 old = self->saved_mask_set ? self->saved_mask : self->sigmask;
         if (a.handler > 1 && sig != SIGKILL) {

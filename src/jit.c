@@ -70,6 +70,7 @@ static u32 flags_used(u64 at, u32 depth, bool direct)
             i64 off = i >> 25 & 1 ? offset14(i) : offset19(i);
             return !depth ? 15 : need | flags_used(at + off, depth - 1, false) | flags_used(at + 4, depth - 1, false);
         }
+        if (i == 0xD4200000) return 15;
         if ((i & 0xFC000000) == 0x94000000) return direct ? need | callee_flags(at + offset26(i)) : need;
         if ((i & 0xFFFFF3E0) == 0xD65F03C0 || (i & 0xFFFFF800) == 0xD65F0800) return direct ? 15 : need;
         if ((i & 0xFFFFFC1F) == 0xD65F0000) return 15;
@@ -2864,18 +2865,19 @@ u8 *jit_thunks(u8 *at, u8 *(*const fn[THUNKS])(Cpu *))
         if (k == T_LINK) mov(true, RCX, AT(RSP, 0)), store(true, ST(link), RCX);
         save_all();
         ins(0, false, 0x0FAE, 2, ST(host_mxcsr));
-        alu_i(SUB, true, R(RSP), 40);
+        alu_i(SUB, true, R(RSP), FRAME - 8);
+        store(true, ST(host_at), RSP);
         lea(true, RCX, AT(R15, -128));
         imm(RAX, (u64)fn[k]);
         ins(0, false, 0xFF, 2, R(RAX));
         test(true, RAX, R(RAX));
         u8 *go = jcc(CC_NE);
         load_all();
-        alu_i(ADD, true, R(RSP), 40);
+        alu_i(ADD, true, R(RSP), FRAME - 8);
         e8(0xC3);
         patch32(go, p);
         load_all();
-        alu_i(ADD, true, R(RSP), 48);
+        alu_i(ADD, true, R(RSP), FRAME);
         ins(0, false, 0xFF, 4, R(RAX));
     }
     return p;

@@ -3,10 +3,10 @@
 
 enum {
     SEND = 1, RCV = 2, RCV_LARGE = 4, RCV_LARGE_IDENTITY = 8, SEND_TIMEOUT = 0x10, SEND_NOTIFY = 0x80, RCV_TIMEOUT = 0x100,
-    SEND_INVALID_DATA = 0x10000002, SEND_INVALID_DEST, SEND_TIMED_OUT, SEND_INTERRUPTED = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY, SEND_INVALID_RIGHT,
+    SEND_INVALID_DATA = 0x10000002, SEND_TIMED_OUT = 0x10000004, SEND_INTERRUPTED = 0x10000007, SEND_MSG_TOO_SMALL, SEND_INVALID_REPLY, SEND_INVALID_RIGHT,
     SEND_INVALID_MEMORY = 0x1000000C, SEND_INVALID_TYPE = 0x1000000F,
     RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT, RCV_TOO_LARGE, RCV_PORT_DIED = 0x10004009, RCV_INTERRUPTED = 0x10004005,
-    COMPLEX = 0x80000000, HEADER = 24, PRESENT = 11,
+    COMPLEX = 0x80000000, HEADER = 24, PRESENT = 11, REPLY_WAIT = 2000,
 };
 #define MSG_VECTOR (1ull << 32)
 
@@ -287,7 +287,8 @@ static u32 receive(const MsgArgs *a)
 
 u32 mach_msg(MsgArgs *a)
 {
-    a->deadline = mach_time() + a->timeout * 1000000;
+    u64 wait = a->timeout && (a->opts & (SEND | RCV)) == (SEND | RCV) ? max(a->timeout, REPLY_WAIT) : a->timeout;
+    a->deadline = mach_time() + wait * 1000000;
     lock();
     u32 err = a->opts & SEND ? send(a) : 0;
     if (!err && a->opts & RCV) err = receive(a);

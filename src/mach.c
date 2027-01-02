@@ -106,13 +106,20 @@ static u32 task_info(Call *c, Task *t)
         u64 v[2] = {t->dyld_info, 0x180};
         memcpy(w, v, 16);
         w[4] = 1;
-        words = 5;
+        words = cap == 4 ? 4 : 5;
         break;
     }
-    case 18: case 20: case 5: {
+    case 18: case 5: {
+        u64 v[4] = {16ull << 30, 64ull << 20};
+        w[0] = t->suspends;
+        memcpy(w + 1, v, 32);
+        words = 10;
+        break;
+    }
+    case 20: {
         u64 v[3] = {16ull << 30, 64ull << 20, 64ull << 20};
         memcpy(w, v, 24);
-        w[11] = 0;
+        w[11] = t->suspends;
         words = 12;
         break;
     }
@@ -318,7 +325,17 @@ static u32 task_call(Call *c, Task *t, u32 id)
         t->special[a] = c->m->desc[0].port;
         c->m->desc[0].port = nullptr;
         return 0;
-    case 3413: case 3420: return 0;
+    case 3401: signal_task(t, 9, nullptr); return 0;
+    case 3407: case 3408: return task_suspend(t, id == 3407);
+    case 3436:
+        port_ref(t->self);
+        t->self->sorights++;
+        c->port[c->nports] = t->self;
+        c->carried[c->nports++] = MOVE_ONCE;
+        return task_suspend(t, true);
+    case 3437: return task_suspend(t, false);
+    case 3413: case 3414: case 3415: return task_handlers(c, t, id != 3413, id != 3414);
+    case 3420: return 0;
     case 3418: put_port(c, port_new(PORT_SEMAPHORE, arg32(c, 4))); return 0;
     case 3419:
         if (c->m->desc[0].port) port_destroy(c->m->desc[0].port);
@@ -326,6 +343,69 @@ static u32 task_call(Call *c, Task *t, u32 id)
     case 3457: put_port(c, port_new(PORT_IDENTITY, t->pid)); return 0;
     }
     return MIG_BAD_ID;
+}
+
+static u32 read_memory(Call *c, u64 at, u64 size)
+{
+    if (!size || size > 1 << 30) return KERN_INVALID_ARGUMENT;
+    void *v = kalloc(size);
+    vm_touch((void *)at, size);
+    if (!ReadProcessMemory(GetCurrentProcess(), (void *)at, v, size, nullptr)) {
+        kfree(v, size);
+        return KERN_INVALID_ADDRESS;
+    }
+    c->data = v;
+    c->data_size = (u32)size;
+    c->ool = true;
+    return 0;
+}
+
+static u32 write_memory(u64 at, const Desc *d)
+{
+    if (!d || d->type != DESC_OOL) return KERN_INVALID_ARGUMENT;
+    return vm_write(at, d->data, d->size) ? 0 : KERN_INVALID_ADDRESS;
+}
+
+static u32 vm_remote(Call *c, Task *t, u32 id);
+
+static u32 copy_remote(Task *from, u64 src, u64 size, u64 *to, u64 mask, u32 flags)
+{
+    u64 *in = kalloc(16);
+    in[0] = src, in[1] = size;
+    Call r = {.in = (const u8 *)in, .end = (const u8 *)(in + 2), .out = (u8 *)&(u64){}};
+    u32 err = vm_remote(&r, from, 4804);
+    kfree(in, 16);
+    if (err) return err;
+    if (!(err = vm_alloc(to, size, mask, flags, PROT_R | PROT_W))) memcpy((void *)*to, r.data, size);
+    kfree(r.data, r.data_size);
+    return err;
+}
+
+static u32 remap(Call *c, u64 at, u64 size, bool limited)
+{
+    u64 mask = arg64(c, 16), src = arg64(c, 28);
+    u32 flags = arg32(c, 24), copy = arg32(c, 36), err;
+    Port *p = c->m->ndesc ? c->m->desc[0].port : nullptr;
+    Task *from = p && p->kind == PORT_TASK ? (Task *)p->object : nullptr;
+    Region r = {.prot = PROT_R | PROT_W};
+    if (!from) return KERN_INVALID_ARGUMENT;
+    if (from != task) {
+        if (!copy) return KERN_NOT_SUPPORTED;
+        if ((err = copy_remote(from, src, size, &at, mask, flags))) return err;
+    } else {
+        if (!vm_query(src, &r) || r.start > src) return KERN_INVALID_ADDRESS;
+        if ((err = vm_alloc(&at, size, mask, flags, PROT_R | PROT_W))) return err;
+        if (!copy) err = share_memory(at, page_down(src), page_up(src + size));
+        else memcpy((void *)at, (void *)src, size);
+        if (err) return err;
+        if (copy && !(r.prot & PROT_W)) vm_protect(at, size, r.prot);
+    }
+    u32 prot = limited ? r.prot & (arg32(c, 40) ? arg32(c, 40) : arg32(c, 44)) : r.prot;
+    if (prot != r.prot) vm_protect(at, size, prot);
+    put64(c, at);
+    put32(c, prot);
+    put32(c, 7);
+    return 0;
 }
 
 static u32 vm_call(Call *c, u32 id)
@@ -340,6 +420,8 @@ static u32 vm_call(Call *c, u32 id)
     case 4801: return vm_unmap(a, b) ? KERN_INVALID_ADDRESS : 0;
     case 4802: return arg32(c, 16) ? 0 : vm_protect(a, b, arg32(c, 20) & 7) ? KERN_INVALID_ADDRESS : 0;
     case 4803: case 4809: case 4810: return 0;
+    case 4804: return read_memory(c, a, b);
+    case 4806: return write_memory(a, c->m->ndesc ? &c->m->desc[0] : nullptr);
     case 4807: memmove((void *)arg64(c, 16), (void *)a, b); return 0;
     case 4808:
         memmove((void *)arg64(c, 16), (void *)a, b);
@@ -355,23 +437,7 @@ static u32 vm_call(Call *c, u32 id)
         put64(c, a);
         return err;
     }
-    case 4813: {
-        u64 mask = arg64(c, 16), src = arg64(c, 28);
-        Region r;
-        if (!vm_query(src, &r) || r.start > src) return KERN_INVALID_ADDRESS;
-        u32 err = vm_alloc(&a, b, mask, arg32(c, 24), PROT_R | PROT_W);
-        if (err) return err;
-        if (arg32(c, 36)) {
-            memcpy((void *)a, (void *)src, b);
-            if (!(r.prot & PROT_W)) vm_protect(a, b, r.prot);
-        } else if ((err = share_memory(a, page_down(src), page_up(src + b)))) {
-            return err;
-        }
-        put64(c, a);
-        put32(c, r.prot);
-        put32(c, 7);
-        return 0;
-    }
+    case 4813: case 4821: return remap(c, a, b, id == 4821);
     case 4817: return make_entry(c, a, b, arg32(c, 16));
     case 4822: return KERN_NOT_SUPPORTED;
     case 4815: case 4816: {
@@ -380,12 +446,15 @@ static u32 vm_call(Call *c, u32 id)
         put64(c, r.start);
         put64(c, r.end - r.start);
         if (id == 4815) {
-            u32 w[19] = {r.prot, 7, 1, 0, 0, r.tag};
+            u32 w[19] = {r.prot, 7, 1, 0, 0, r.tag}, n = arg32(c, 12);
+            if (n != 12) n = 19;
+            w[n == 12 ? 7 : 11] = 2u << 24;
             put32(c, arg32(c, 8));
-            put32(c, 19);
-            put(c, w, 76);
+            put32(c, n);
+            put(c, w, n * 4);
         } else {
             u32 w[9] = {r.prot, 7, 1, 0, 0, 0, 0, 0, 0};
+            put_port(c, nullptr);
             put32(c, 9);
             put(c, w, 36);
         }
@@ -399,28 +468,17 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
 {
     u32 a = arg32(c, 0);
     switch (id) {
-    case 3603: {
-        if (a != 6) return KERN_INVALID_ARGUMENT;
-        if (t->task != task || (t != self && !t->chan)) return KERN_FAILURE;
-        const Cpu *cpu = (const Cpu *)t->cpu;
-        u64 state[34];
-        memcpy(state, cpu->x, sizeof cpu->x);
-        state[32] = cpu->pc;
-        state[33] = cpu->nzcv;
-        put32(c, 68);
-        put(c, state, sizeof state);
+    case 3603: return thread_get(c, t);
+    case 3604: return thread_set(c, t);
+    case 3605: case 3606: return thread_suspend(t, id == 3605);
+    case 3607: case 3608: return thread_abort(t);
+    case 3628: {
+        u32 n = arg32(c, 8);
+        if (n > 1000 || c->end - c->in < 12 + (i64)n * 4) return KERN_INVALID_ARGUMENT;
+        put32(c, n);
+        put(c, c->in + 12, n * 4);
         return 0;
     }
-    case 3605:
-        if (t != self) return KERN_NOT_SUPPORTED;
-        t->suspended++;
-        while (t->suspended && !sleep_on(&t->suspended, FOREVER));
-        t->suspended = 0;
-        return 0;
-    case 3606:
-        if (!t->suspended) return KERN_FAILURE;
-        if (!--t->suspended) wake_all(&t->suspended);
-        return 0;
     case 3610:
         if (a >= countof(t->special)) return KERN_INVALID_ARGUMENT;
         put_port(c, a == 1 ? t->self : t->special[a]);
@@ -434,8 +492,10 @@ static u32 thread_call(Call *c, Thread *t, u32 id)
             words = 6;
         } else if (a == 3) {
             words = 10;
-            w[6] = 1;
+            w[6] = on_hold(t) ? 2 : t->chan ? 3 : 1;
+            w[8] = t->suspended;
         } else if (a == 5) {
+            strcpy((char *)(w + 12), t->name);
             words = 28;
         } else {
             return KERN_INVALID_ARGUMENT;
@@ -479,7 +539,18 @@ static u32 host_call(Call *c, Port *host, u32 id)
 
 static u32 vm_remote(Call *c, Task *t, u32 id)
 {
-    static const u32 able[] = {4800, 4801, 4802, 4803, 4811, 4815, 4816, 4817};
+    if (id == 4808) {
+        u64 to = arg64(c, 16);
+        u32 err = vm_remote(c, t, 4804);
+        if (err) return err;
+        memcpy((void *)to, c->data, c->data_size);
+        kfree(c->data, c->data_size);
+        c->data = nullptr;
+        c->ool = false;
+        put64(c, c->data_size);
+        return 0;
+    }
+    static const u32 able[] = {4800, 4801, 4802, 4803, 4804, 4806, 4811, 4815, 4816, 4817};
     bool ok = false;
     for (u32 i = 0; i < countof(able); i++) ok |= able[i] == id;
     if (!ok) return MIG_BAD_ID;
@@ -540,6 +611,7 @@ Msg *mig_call(Port *p, Msg *req)
     if (p->dead) err = KERN_TERMINATED;
     else if (p->kind == PORT_TASK && id / 100 == 32) err = port_call(&c, (Task *)p->object, id);
     else if (p->kind == PORT_TASK && id / 100 == 34) err = task_call(&c, (Task *)p->object, id);
+    else if (p->kind == PORT_TASK && (id == 3813 || id == 4812)) put32(&c, arg32(&c, 20)), err = 0;
     else if (p->kind == PORT_TASK && id / 100 == 48) err = (Task *)p->object == task ? vm_call(&c, id) : vm_remote(&c, (Task *)p->object, id);
     else if (p->kind == PORT_TASK && (id == 8000 || id == 8001)) err = 0;
     else if (p->kind == PORT_IDENTITY && id == 3458) {
@@ -725,6 +797,10 @@ static u32 locked_trap(u32 n, const u64 *a)
         if (!(e = entry_of(task, (u32)a[1]))) return KERN_INVALID_NAME;
         e->port->context = n == 41 ? a[2] : 0;
         return 0;
+    case 46:
+        if (!(e = entry_of(task, (u32)a[0])) || e->port->kind != PORT_TASK || !e->port->object) return KERN_FAILURE;
+        *(u32 *)a[1] = ((Task *)e->port->object)->pid;
+        return 0;
     case 50:
         if (!self->reply || self->reply->dead) {
             if (self->reply) port_unref(self->reply);
@@ -763,9 +839,13 @@ static u32 locked_trap(u32 n, const u64 *a)
     return KERN_NOT_SUPPORTED;
 }
 
+static bool targets_task(u32 n) { return (n >= 10 && n <= 25) || (n >= 40 && n <= 42) || n == 76 || n == 77; }
+
 u64 mach_trap(Cpu *c, u32 n, const u64 *a)
 {
     (void)c;
+    static u32 own;
+    if (own && targets_task(n) && (u32)a[0] != own) return SEND_INVALID_DEST;
     switch (n) {
     case 10: return vm_alloc((u64 *)a[1], a[2], 0, (u32)a[3], PROT_R | PROT_W);
     case 11: return 0;
@@ -796,5 +876,6 @@ u64 mach_trap(Cpu *c, u32 n, const u64 *a)
     lock();
     u32 r = locked_trap(n, a);
     unlock();
+    if (n == 28) own = r;
     return n >= 26 && n <= 29 ? r : (u64)(i64)(i32)r;
 }

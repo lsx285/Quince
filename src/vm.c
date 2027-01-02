@@ -388,6 +388,27 @@ done:
     return s;
 }
 
+bool vm_write(u64 at, const void *from, u64 size)
+{
+    vm_touch((void *)at, size);
+    AcquireSRWLockExclusive(&lock);
+    const u8 *s = from;
+    u64 a = at, e = at + size;
+    for (u64 to; a < e; s += to - a, a = to) {
+        u32 i = find(a);
+        if (i == count || regions[i].start > a) break;
+        const Region *r = &regions[i];
+        DWORD old;
+        to = min(e, r->end);
+        if (!VirtualProtect((void *)a, to - a, r->kind == R_FILE ? PAGE_WRITECOPY : PAGE_READWRITE, &old)) break;
+        memcpy((void *)a, s, to - a);
+        VirtualProtect((void *)a, to - a, old, &old);
+    }
+    jit_flush(at, a);
+    ReleaseSRWLockExclusive(&lock);
+    return a >= e;
+}
+
 void vm_touch(const void *p, u64 size)
 {
     u64 at = (u64)p & ~4095ull, e = (u64)p + size;

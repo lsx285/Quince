@@ -8,6 +8,7 @@
 enum { UNIT = 512, UNIT_ROOM = 1 << 17, EXITS = 1024 };
 #define BIT32(n) (1u << (n))
 enum { T_MISS, T_STEP, T_SVC, T_POLL, T_LINK, T_RET, T_ENTER, T_RETRY, THUNKS };
+enum { FRAME = 48 };
 
 typedef struct {
     u8 *from, *stub;
@@ -37,3 +38,4 @@ void jit_flush(u64 from, u64 to);
 void jit_patch(u8 *from, const u8 *to);
 bool jit_tagged(u64 pc);
 void cpu_event(Cpu *c);
+void cpu_try(Cpu *c);

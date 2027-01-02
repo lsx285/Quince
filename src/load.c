@@ -7,7 +7,7 @@ char exec_path[1024];
 enum { MH_MAGIC_64 = 0xFEEDFACF, FAT_MAGIC = 0xCAFEBABE, CPU_ARM64 = 0x100000C, LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_BUILD_VERSION = 0x32, LC_MAIN = 0x80000028 };
 
 typedef struct {
-    u64 base, entry, top, size;
+    u64 base, entry, top, size, infos;
     u32 platform;
 } Loaded;
 
@@ -45,13 +45,15 @@ static i32 load_macho(const char *path, u64 at, Loaded *out)
     u64 base = vm_map(at ? at : lo, hi - lo, 0, at || lo >= ARENA_LO ? VM_FIXED : 0, nullptr, 0, 0, 0);
     if (!base) return ENOMEM;
     u64 slide = base - lo;
-    *out = (Loaded){base, 0, base + hi - lo, hi - lo, 0};
+    *out = (Loaded){base, 0, base + hi - lo, hi - lo};
     c = h + 32;
     for (u32 i = 0; i < ncmds; i++, c += rd32(c + 4)) {
         u32 cmd = rd32(c);
         if (cmd == LC_SEGMENT_64 && memcmp(c + 8, "__PAGEZERO", 11)) {
             u64 va = rd64(c + 24) + slide, vs = page_up(rd64(c + 32)), fo = rd64(c + 40), fs = rd64(c + 48);
             u32 prot = rd32(c + 60);
+            for (u32 k = 0; k < rd32(c + 64); k++)
+                if (!strncmp((const char *)c + 72 + k * 80, "__all_image_info", 16)) out->infos = rd64(c + 104 + k * 80) + slide;
             if (!vs) continue;
             u64 fp = min(page_up(fs), vs);
             if (fp && !vm_map(va, fp, prot, VM_FIXED | VM_OVERWRITE, sec, off + fo, off + fo + fs, 0)) return ENOMEM;
@@ -216,12 +218,13 @@ static u64 file_id(const char *path)
     return (u64)bi.nFileIndexHigh << 32 | bi.nFileIndexLow;
 }
 
+enum : u64 { DYLD_AT = 0x170000000 };
 static Loaded dyld;
 
 void load_shared(void)
 {
     each_cache(map_cache_file, nullptr);
-    if (load_macho("/usr/lib/dyld", 0, &dyld)) die("cannot load dyld");
+    if (load_macho("/usr/lib/dyld", DYLD_AT, &dyld)) die("cannot load dyld");
     fill_commpage(COMMPAGE);
     fill_commpage(COMMPAGE - 0x8000);
 }
@@ -232,6 +235,7 @@ i32 load_process(const char *path, char **argv, char **envp, Image *out)
     i32 err = load_macho(path, 0, &app);
     if (err) return err;
     task->platform = app.platform;
+    task->dyld_info = dyld.infos;
     u64 size = 8 << 20, stack = vm_map(ARENA_HI - (64 << 20), size, PROT_R | PROT_W, 0, nullptr, 0, 0, 30), sp = stack + size;
     char buf[1100];
     u64 apple[32], r[6];

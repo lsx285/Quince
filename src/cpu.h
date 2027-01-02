@@ -27,9 +27,9 @@ typedef struct Cpu {
     bool interrupted;
     V v[32];
     V k[60];
-    void *host_sp, *host_limit;
+    void *host_sp, *host_limit, *host_at;
     u64 link, address_mask;
-    u32 mxcsr, host_mxcsr;
+    u32 mxcsr, host_mxcsr, epoch;
 } Cpu;
 
 enum { STOP_NONE, STOP_SVC, STOP_BRK, STOP_UNDEF };

@@ -80,7 +80,7 @@ static DWORD WINAPI controller(void *arg)
         }
         remote_run();
         for (Thread *t = task->threads; t; t = t->next)
-            if (t->cpu && !t->chan && signal_due(t)) ((Cpu *)t->cpu)->irq = 1;
+            if (t->cpu && !t->chan && (signal_due(t) || on_hold(t))) ((Cpu *)t->cpu)->irq = 1;
         u64 next = pool_timers(task);
         if (task->pool.creating != 1) sleep_on(&task->control, next);
     }
@@ -496,13 +496,13 @@ static Ret wait_child(i32 pid, u32 *status, u32 options, u64 usage)
             if (t->parent != task || t->state == TASK_GONE) continue;
             if (pid > 0 ? t->pid != (u32)pid : pid == 0 ? t->pgid != task->pgid : pid != -1 && t->pgid != (u32)-pid) continue;
             any = true;
-            bool stop = options & 2 && t->stopped && t->status;
+            bool stop = (options & 2 || t->tracer == task) && t->stopped && t->status;
             if (t->state != TASK_ZOMBIE && !stop) continue;
             u32 id = t->pid;
             if (status) *status = t->status;
             fill_usage(usage, t->cpu_time);
             if (stop) t->status = 0;
-            else unlink_task(t);
+            else if (!trace_over(t)) unlink_task(t);
             unlock();
             return ok(id);
         }

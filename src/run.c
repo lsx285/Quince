@@ -50,20 +50,27 @@ void dump(const Cpu *c)
     }
 }
 
-static thread_local bool in_call;
+static thread_local volatile bool in_call;
 
 static Ret guarded(Cpu *c, i64 n, const u64 *a)
 {
     Ret r;
-    in_call = true;
+    in_call = self->calling = true;
     __try {
         r = n < 0 ? (Ret){mach_trap(c, (u32)-n, a)} : bsd_call(c, (u32)n, a);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         unlock_if_held();
         r = (Ret){KERN_INVALID_ADDRESS, .err = EFAULT};
     }
-    in_call = false;
+    in_call = self->calling = false;
     return r;
+}
+
+static bool replaced(void)
+{
+    bool done = self->restated;
+    self->restated = false;
+    return done;
 }
 
 static void call(Cpu *c)
@@ -83,7 +90,8 @@ static void call(Cpu *c)
             c->x[0] = mach_ticks();
             return;
         }
-        c->x[0] = guarded(c, n, a).v0;
+        u64 v = guarded(c, n, a).v0;
+        if (!replaced()) c->x[0] = v;
         if (trace) tracef("[%u] trap %lld(%llx, %llx, %llx, %llx) = %llx\n", task->pid, -n, a[0], a[1], a[2], a[3], c->x[0]);
         return;
     }
@@ -95,7 +103,7 @@ static void call(Cpu *c)
         bool path = n == 5 || n == 33 || n == 58 || n == 338 || n == 340 || n == 220 || n == 274;
         tracef("[%u] %s(%llx%s%s%s, %llx, %llx, %llx) = %llx err %d\n", task->pid, call_name((u32)n), a[0], path ? " \"" : "", path ? (char *)a[0] : "", path ? "\"" : "", a[1], a[2], a[3], r.v0, r.err);
     }
-    if (r.err == -1) return;
+    if (replaced() || r.err == -1) return;
     c->interrupted = r.err == EINTR;
     if (r.err) {
         c->x[0] = (u64)r.err;
@@ -109,18 +117,56 @@ static void call(Cpu *c)
 
 static thread_local Cpu *current;
 
-void cpu_event(Cpu *c)
+static thread_local volatile bool probing;
+
+static void guest_trap(Cpu *c, u64 at)
+{
+    Region r;
+    bool mapped = vm_query(at, &r) && r.start <= at;
+    c->fault = at;
+    c->irq = 1;
+    trap_set(1, mapped ? 2 : 1, at, mapped ? 10 : 11);
+}
+
+void cpu_try(Cpu *c)
+{
+    static u32 (*volatile step)(Cpu *) = cpu_step;
+    probing = true;
+    u64 at;
+    __try {
+        step(c);
+    } __except (at = GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1], EXCEPTION_EXECUTE_HANDLER) {
+        guest_trap(c, at);
+    }
+    probing = false;
+}
+
+static void stop_event(Cpu *c)
 {
     if (c->stop == STOP_SVC) {
         call(c);
         files_release();
     } else if (c->stop) {
-        tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, c->stop == STOP_BRK ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
+        bool brk = c->stop == STOP_BRK;
+        if (!task->tracer) tracef("[%u] %s: %s at %llx (%08x)\n", task->pid, task->path, brk ? "breakpoint" : "undefined instruction", c->pc, *(u32 *)c->pc);
         if (task->pid == 1) dump(c), task_exit(5);
-        signal_fault(c->stop == STOP_BRK ? 5 : 4);
+        trap_set(brk ? 6 : 2, 1, brk ? c->pc : *(u32 *)c->pc, brk ? 5 : 4);
     }
     c->stop = c->irq = 0;
-    if (signal_due(self)) signal_deliver(c);
+}
+
+void cpu_event(Cpu *c)
+{
+    stop_event(c);
+    for (;;) {
+        if (self->trap) trap_raise();
+        if (signal_due(self) || on_hold(self)) signal_deliver(c);
+        if (!self->step) break;
+        cpu_try(c);
+        bool trapped = self->trap || (c->stop && c->stop != STOP_SVC);
+        stop_event(c);
+        if (!trapped) trap_set(6, 1, 0, 5);
+    }
     c->interrupted = false;
 }
 
@@ -128,6 +174,7 @@ void run(Cpu *c)
 {
     current = c;
     self->cpu = (u64)c;
+    if (on_hold(self)) c->irq = 1;
     jit_run(c);
 }
 
@@ -136,6 +183,7 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
     EXCEPTION_RECORD *r = e->ExceptionRecord;
     if (jit_fault(e, current)) return EXCEPTION_CONTINUE_EXECUTION;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    if (probing && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     if (in_call && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[1] < GUEST_HI) {
         tracef("[%u] bad pointer %llx in call %d, host %llx\n", task->pid, r->ExceptionInformation[1], self->number, (u64)r->ExceptionAddress - (u64)GetModuleHandleW(nullptr));
         return EXCEPTION_CONTINUE_SEARCH;
@@ -149,8 +197,3 @@ static LONG CALLBACK on_crash(EXCEPTION_POINTERS *e)
 
 void watch_crashes(void) { AddVectoredExceptionHandler(0, on_crash); }
 
-void guest_trap(Cpu *c, u64 at)
-{
-    c->fault = at;
-    signal_fault(11);
-}

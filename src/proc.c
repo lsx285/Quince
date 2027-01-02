@@ -62,6 +62,7 @@ static const Node nodes[] = {
     {"vm.malloc_ranges", nullptr, 0, NUM},
     {"security.mac.lockdown_mode_state", nullptr, 0, NUM},
     {"sysctl.proc_translated", nullptr, 0, NUM},
+    {"sysctl.proc_cputype", nullptr, 0x100000C, NUM},
     {"hw.machine", "arm64", 0, STR, 6, 1},
     {"hw.model", "Macmini9,1", 0, STR, 6, 2},
     {"hw.ncpu", nullptr, ~0ull, NUM, 6, 3},
@@ -105,6 +106,11 @@ static const Node nodes[] = {
     {"hw.optional.arm.FEAT_SHA3", nullptr, 1, NUM},
     {"hw.optional.arm.FEAT_FP16", nullptr, 1, NUM},
     {"hw.optional.arm.FEAT_DotProd", nullptr, 1, NUM},
+    {"hw.ephemeral_storage", nullptr, 0, NUM},
+    {"kern.darkboot", nullptr, 0, NUM},
+    {"kern.max_task_pmem", nullptr, 0, NUM},
+    {"security.mac.amfi.developer_mode_status", nullptr, 1, NUM},
+    {"vm.task_no_footprint_for_debug", nullptr, 0, NUM},
     {"machdep.cpu.brand_string", "Apple M1", 0, STR},
 };
 
@@ -204,10 +210,10 @@ static Ret sysctl(const u32 *mib, u32 n, u64 old, u64 len, u64 new, u64 newlen)
         u32 out[2] = {0x7000, (u32)(d - nodes)};
         return give(old, len, out, 8);
     }
-    if (n == 2 && mib[0] == 0x7000) return give_node(&nodes[mib[1]], old, len);
+    if (n >= 2 && mib[0] == 0x7000) return give_node(&nodes[mib[1]], old, len);
     if (n == 2 && mib[0] == 1 && mib[1] == 59) return give(old, len, &(u64){ARENA_HI - (56 << 20)}, 8);
     if (n == 3 && mib[0] == 1 && (mib[1] == 49 || mib[1] == 38)) return process_args(mib[2], old, len);
-    if (n == 4 && mib[0] == 1 && mib[1] == 14) return process_list(mib[2], mib[3], old, len);
+    if (n >= 3 && mib[0] == 1 && mib[1] == 14) return process_list(mib[2], n > 3 ? mib[3] : 0, old, len);
     for (u32 i = 0; i < countof(nodes) && n == 2; i++)
         if (nodes[i].mib0 && nodes[i].mib0 == mib[0] && nodes[i].mib1 == mib[1]) return give_node(&nodes[i], old, len);
     tracef("sysctl %u.%u (%u) is missing\n", mib[0], n > 1 ? mib[1] : 0, n);
@@ -341,8 +347,27 @@ static Ret io_policy(u32 cmd, u32 *p)
     return ok(0);
 }
 
-static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
+static Ret region_path(u32 winpid, u64 at, u64 buf, u32 size)
 {
+    struct {
+        u64 start, size;
+        char path[1024];
+    } out = {.path = "/"};
+    if (size < sizeof out) return fail(ENOMEM);
+    HANDLE p = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, winpid);
+    MEMORY_BASIC_INFORMATION m;
+    i32 err = p && VirtualQueryEx(p, (void *)at, &m, sizeof m) ? vfs_mapped(p, at, out.path + 1, sizeof out.path - 1) : EINVAL;
+    if (p) CloseHandle(p);
+    if (err) return fail(err);
+    out.start = (u64)m.BaseAddress;
+    out.size = m.RegionSize;
+    memcpy((void *)buf, &out, sizeof out);
+    return ok(sizeof out);
+}
+
+static Ret process_info(u32 call, u32 pid, u32 flavor, u64 arg, u64 buf, u32 size)
+{
+    if (call == 15) task->dyld_info = buf;
     if (call == 5 || call == 8 || call == 15) return ok(0);
     lock();
     Ret r = fail(ESRCH);
@@ -396,6 +421,11 @@ static Ret process_info(u32 call, u32 pid, u32 flavor, u64 buf, u32 size)
             n = 56;
             break;
         case 20: n = 40; break;
+        case 31: {
+            u32 winpid = t->winpid;
+            unlock();
+            return region_path(winpid, arg, buf, size);
+        }
         case 30: memcpy(b, &t->platform, 4), n = 4; break;
         }
         if (n && size >= n) memcpy((void *)buf, b, n), r = ok(n);
@@ -570,7 +600,8 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 327: return ok(0);
     case 89: return ok(FDS);
     case 322: return io_policy((u32)a[0], (u32 *)a[1]);
-    case 545: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[6], (u32)a[7]);
+    case 545: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[5], a[6], (u32)a[7]);
+    case 26: return do_ptrace((u32)a[0], (u32)a[1], a[2], (u32)a[3]);
     case 36: case 180: case 440: case 445: case 446: case 454: case 444: case 530: case 535: case 552: return ok(0);
     case 49: strncpy((char *)a[0], task->login, a[1]); return ok(0);
     case 50: strncpy(task->login, (const char *)a[0], sizeof task->login - 1); return ok(0);
@@ -590,7 +621,7 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         i32 e = semaphore_sleep((u32)a[0], (u32)a[1], a[2], a[3], (i64)a[4], (u32)a[5]);
         return e ? fail(e) : ok(0);
     }
-    case 336: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[4], (u32)a[5]);
+    case 336: return process_info((u32)a[0], (u32)a[1], (u32)a[2], a[3], a[4], (u32)a[5]);
     case 360: return thread_create(a[0], a[1], a[2], a[3], (u32)a[4]);
     case 361: return thread_finish(c, a[0], a[1], (u32)a[2], (u32)a[3]);
     case 366: {

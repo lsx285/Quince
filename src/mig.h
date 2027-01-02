@@ -32,6 +32,12 @@ struct Memory {
 
 Memory *memory_new(u64 at, u64 size);
 u32 map_memory(u64 *at, u64 size, u32 flags, u32 prot, const Memory *m, u64 off, bool copy);
+u32 thread_get(Call *c, Thread *t);
+u32 thread_set(const Call *c, Thread *t);
+u32 thread_abort(Thread *t);
+u32 thread_suspend(Thread *t, bool on);
+u32 task_suspend(Task *t, bool on);
+u32 task_handlers(Call *c, Task *t, bool get, bool set);
 u32 iokit_call(Call *c, Port *p, u32 id);
 u32 hid_device(Call *c, u32 device, u32 id);
 u64 hid_entry(u32 device);

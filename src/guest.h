@@ -28,6 +28,7 @@ u64 vm_map(u64 at, u64 size, u32 prot, u32 flags, HANDLE section, u64 off, u64 l
 i32 vm_unmap(u64 at, u64 size);
 i32 vm_protect(u64 at, u64 size, u32 prot);
 bool vm_query(u64 at, Region *out);
+bool vm_write(u64 at, const void *from, u64 size);
 void vm_touch(const void *p, u64 size);
 bool vm_zero(u64 at, u64 size);
 HANDLE vm_share(u64 at, u64 size, u64 *off);
@@ -59,6 +60,7 @@ extern char exec_path[1024];
 void tracef(const char *fmt, ...);
 i32 vfs_real(const char *path, bool follow, char *out, size_t cap);
 u64 vfs_inode(u64 id);
+i32 vfs_mapped(HANDLE process, u64 at, char *out, u32 cap);
 i32 vfs_by_id(u64 id, char *out, u32 cap);
 HANDLE vfs_open_real(const char *real, ACCESS_MASK access, u32 disp, u32 opts, u32 mode, i32 *err);
 i32 vfs_readlink(const char *path, char *out, u32 cap);

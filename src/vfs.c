@@ -1,4 +1,5 @@
 #include "kern.h"
+#include <psapi.h>
 #include "errno.h"
 
 static HANDLE root;
@@ -131,6 +132,33 @@ static bool handle_name(HANDLE h, Name *n)
 
 u64 vfs_inode(u64 id) { return id == root_id ? ROOT_INODE : id; }
 
+static i32 inner_path(Name *at, char *out, u32 cap)
+{
+    Name top;
+    if (!handle_name(root, &top) || at->size < top.size || memcmp(at->text, top.text, top.size)) return ENOENT;
+    u32 n = (at->size - top.size) / 2;
+    wchar_t *w = at->text + top.size / 2;
+    if (n && *w++ != L'\\') return ENOENT;
+    if (n) n--;
+    for (u32 i = 0; i < n; i++) w[i] = w[i] == L'\\' ? L'/' : w[i] >= 0xF000 && w[i] < 0xF080 ? w[i] & 0x7F : w[i];
+    i32 len = n ? WideCharToMultiByte(CP_UTF8, 0, w, (i32)n, out, (i32)cap - 1, nullptr, nullptr) : 0;
+    if (n && !len) return ENAMETOOLONG;
+    out[len] = 0;
+    return 0;
+}
+
+i32 vfs_mapped(HANDLE process, u64 at, char *out, u32 cap)
+{
+    wchar_t device[2048], *w = device;
+    Name n;
+    if (!K32GetMappedFileNameW(process, (void *)at, device, countof(device))) return ENOENT;
+    for (u32 i = 0; i < 2 && w; i++) w = wcschr(w + 1, L'\\');
+    if (!w) return ENOENT;
+    n.size = (u32)wcslen(w) * 2;
+    memcpy(n.text, w, n.size);
+    return inner_path(&n, out, cap);
+}
+
 i32 vfs_by_id(u64 id, char *out, u32 cap)
 {
     if (id == ROOT_INODE) id = root_id;
@@ -141,19 +169,10 @@ i32 vfs_by_id(u64 id, char *out, u32 cap)
     NTSTATUS st = NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
                                FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
     if (st < 0) return ENOENT;
-    Name at, top;
-    bool known = handle_name(h, &at) && handle_name(root, &top);
+    Name at;
+    bool known = handle_name(h, &at);
     NtClose(h);
-    if (!known || at.size < top.size || memcmp(at.text, top.text, top.size)) return ENOENT;
-    u32 n = (at.size - top.size) / 2;
-    wchar_t *w = at.text + top.size / 2;
-    if (n && *w++ != L'\\') return ENOENT;
-    if (n) n--;
-    for (u32 i = 0; i < n; i++) w[i] = w[i] == L'\\' ? L'/' : w[i] >= 0xF000 && w[i] < 0xF080 ? w[i] & 0x7F : w[i];
-    i32 len = n ? WideCharToMultiByte(CP_UTF8, 0, w, (i32)n, out, (i32)cap - 1, nullptr, nullptr) : 0;
-    if (n && !len) return ENAMETOOLONG;
-    out[len] = 0;
-    return 0;
+    return known ? inner_path(&at, out, cap) : ENOENT;
 }
 
 i32 vfs_real(const char *path, bool follow, char *out, size_t cap)
