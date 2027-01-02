@@ -3,7 +3,7 @@
 
 enum { DESK_ROOM = 128, DESK_MAIN = 1, DESK_HIDDEN = 2, CURSOR_ROOM = 96 };
 enum { DESK_CLOSE, DESK_MINIMIZE, DESK_ZOOM };
-typedef enum { ORDER_FOCUS, ORDER_BOUNDS, ORDER_CLOSE, ORDER_HIDE, ORDER_SHOW, ORDER_CURSOR } OrderKind;
+typedef enum { ORDER_FOCUS, ORDER_BOUNDS, ORDER_CLOSE, ORDER_HIDE, ORDER_SHOW, ORDER_CURSOR, ORDER_THEME } OrderKind;
 
 typedef struct {
     uint32_t id, parent, pid, flags;

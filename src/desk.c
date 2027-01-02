@@ -3,6 +3,7 @@
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
+#pragma comment(lib, "advapi32")
 
 enum { ORDERS = 64 };
 
@@ -212,6 +213,7 @@ static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
 
 static void paint(Pane *p, const Shown *s)
 {
+    if (IsIconic(p->window)) return;
     bool fresh = p->width != (i32)s->width || p->height != (i32)s->height;
     if (fresh) {
         BITMAPINFO info = {.bmiHeader = {sizeof info.bmiHeader, (i32)s->width, -(i32)s->height, 1, 32}};
@@ -231,7 +233,7 @@ static void paint(Pane *p, const Shown *s)
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UPDATELAYEREDWINDOWINFO u = {sizeof u, nullptr, &(POINT){p->w.x, p->w.y}, &(SIZE){p->width, p->height}, p->dc, &(POINT){}, 0, &blend, ULW_ALPHA, fresh ? nullptr : &dirty};
     applying = true;
-    if (top < bottom && !IsIconic(p->window)) UpdateLayeredWindowIndirect(p->window, &u);
+    if (top < bottom) UpdateLayeredWindowIndirect(p->window, &u);
     applying = false;
 }
 
@@ -353,20 +355,35 @@ static HANDLE start_bridge(const wchar_t *dir)
     return p.hProcess;
 }
 
+static void send_theme(HKEY key, HANDLE changed)
+{
+    static DWORD last = 2;
+    DWORD light = 1, size = sizeof light;
+    RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changed, TRUE);
+    RegGetValueW(key, nullptr, L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+    if (light != last) order(ORDER_THEME, !light, nullptr);
+    last = light;
+}
+
 void desk_main(const wchar_t *dir)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     screen_width = GetSystemMetrics(SM_CXSCREEN), screen_height = GetSystemMetrics(SM_CYSCREEN);
     vfs_init(dir);
     kernel_open();
-    HANDLE wait[] = {frame_event(DESKTOP), start_bridge(dir)};
+    HKEY themes;
+    LSTATUS e = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, nullptr, 0, KEY_READ, nullptr, &themes, nullptr);
+    if (e) die("cannot read the Windows theme (%ld)", e);
+    HANDLE wait[] = {frame_event(DESKTOP), start_bridge(dir), CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     WNDCLASSW c = {.lpfnWndProc = on_message, .hInstance = GetModuleHandleW(nullptr), .hCursor = LoadCursorW(nullptr, IDC_ARROW), .lpszClassName = L"QuinceWindow"};
     RegisterClassW(&c);
     cursor = LoadCursorW(nullptr, IDC_ARROW);
+    send_theme(themes, wait[2]);
     for (;;) {
-        u32 r = MsgWaitForMultipleObjects(2, wait, FALSE, INFINITE, QS_ALLINPUT);
+        u32 r = MsgWaitForMultipleObjects(countof(wait), wait, FALSE, INFINITE, QS_ALLINPUT);
         if (r == WAIT_OBJECT_0 + 1) return;
         if (r == WAIT_OBJECT_0) refresh();
+        if (r == WAIT_OBJECT_0 + 2) send_theme(themes, wait[2]);
         for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
             TranslateMessage(&m);
             DispatchMessageW(&m);

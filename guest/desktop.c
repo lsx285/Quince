@@ -17,6 +17,8 @@
 typedef void (^Frame)(int status, uint64_t time, IOSurfaceRef surface, CFTypeRef update);
 
 extern int create_and_switch_to_per_session_launchd(const char *, int), load_launchd_jobs_at_loginwindow_prompt(int);
+extern void SLSSessionSetCurrentSessionProperties(CFDictionaryRef);
+extern void SLSSetAppearanceThemeLegacy(bool);
 extern int SLSMainConnectionID(void), SLSSetLoginwindowConnection(int), SLSSetLoginName(int, const char *), SLSGetEventPort(int, mach_port_t *);
 extern int SLSRegisterNotifyProc(void (*)(uint32_t, void *, size_t, void *), uint32_t, void *);
 extern int SLSRequestNotificationsForWindows(int, const uint32_t *, int);
@@ -74,6 +76,10 @@ static void log_in(char **v)
     server = SLSMainConnectionID();
     SLSSetLoginwindowConnection(server);
     SLSSetLoginName(server, user);
+    const void *done = CFSTR("kCGSSessionLoginDoneKey"), *yes = kCFBooleanTrue;
+    CFDictionaryRef state = CFDictionaryCreate(nullptr, &done, &yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    SLSSessionSetCurrentSessionProperties(state);
+    CFRelease(state);
     uint64_t click = 500000000;
     IOHIDSetParameter(NXOpenEventStatus(), CFSTR(kIOHIDClickTimeKey), &click, sizeof click);
     pid_t child = fork();
@@ -377,6 +383,7 @@ static void shut(Window *w)
 static void obey(const DeskOrder *o)
 {
     if (o->kind == ORDER_CURSOR) return send_cursor();
+    if (o->kind == ORDER_THEME) return SLSSetAppearanceThemeLegacy(o->id);
     Window *w = find(o->id);
     if (!w) return;
     switch (o->kind) {
