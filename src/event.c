@@ -1,7 +1,7 @@
 #include "file.h"
 
 enum {
-    READ = -1, WRITE = -2, VNODE = -4, PROCS = -5, SIGNAL = -6, TIMER = -7, MACHPORT = -8, USER = -10, EXCEPT = -15, WORKLOOP = -17,
+    READ = -1, WRITE = -2, VNODE = -4, PROCS = -5, SIGNAL = -6, TIMER = -7, MACHPORT = -8, USER = -10, SOCKET = -13, EXCEPT = -15, WORKLOOP = -17,
     ADD = 1, REMOVE = 2, ENABLE = 4, DISABLE = 8, ONESHOT = 0x10, CLEAR = 0x20, RECEIPT = 0x40, DISPATCH = 0x80, SPECIFIC = 0x100, VANISHED = 0x200,
     FAILED = 0x4000, END = 0x8000,
     IMMEDIATE = 1, ERROR_EVENTS = 2, STACK_DATA = 8, WORKQ = 0x20, LOOP = 0x400, MUST_EXIST = 0x20000, MUST_NOT_EXIST = 0x40000,
@@ -65,14 +65,16 @@ void notes_fire(Note *list, u32 hint)
     }
 }
 
+static Note **file_notes(const File *f)
+{
+    return f->kind == F_KQUEUE ? &((Kq *)f->obj)->watchers : f->obj ? &((Sock *)f->obj)->notes : nullptr;
+}
+
 static Note **home(Note *n)
 {
     if (!n->obj) return nullptr;
     switch (n->filter) {
-    case READ: case WRITE: case EXCEPT: {
-        File *f = n->obj;
-        return f->kind == F_KQUEUE ? &((Kq *)f->obj)->watchers : f->obj ? &((Sock *)f->obj)->notes : nullptr;
-    }
+    case READ: case WRITE: case EXCEPT: case SOCKET: return file_notes(n->obj);
     case MACHPORT: return &((Port *)n->obj)->notes;
     case PROCS: case SIGNAL: return &((Task *)n->obj)->notes;
     }
@@ -121,11 +123,19 @@ static void drop_note(Note *n)
     kfree(n, sizeof *n);
 }
 
+void notes_forget(File *f, i32 fd)
+{
+    Note **list = file_notes(f);
+    for (Note *n = list ? *list : nullptr, *next; n; n = next) {
+        next = n->peer;
+        if (n->obj == f && (fd < 0 || (i32)n->ident == fd)) drop_note(n);
+    }
+}
+
 void kq_close(Kq *q)
 {
     if (--q->refs) return;
     while (q->notes) drop_note(q->notes);
-    note_detach_all(&q->watchers);
     kfree(q, sizeof *q);
 }
 
@@ -199,7 +209,7 @@ static i32 attach(Note *n, const Event *e)
 {
     Note **list = nullptr;
     switch (n->filter) {
-    case READ: case WRITE: case EXCEPT: {
+    case READ: case WRITE: case EXCEPT: case SOCKET: {
         i32 fd = (i32)n->ident;
         File *f = fd >= 0 && fd < task->nfds ? task->fds[fd].f : nullptr;
         if (!f) return EBADF;
@@ -211,7 +221,7 @@ static i32 attach(Note *n, const Event *e)
         }
         i64 data;
         bool eof;
-        if (n->filter != EXCEPT && file_ready(f, n->filter == WRITE, &data, &eof)) activate(n);
+        if (n->filter == SOCKET ? f->kind == F_SOCKET && sock_state(f->obj) & n->fflags : n->filter != EXCEPT && file_ready(f, n->filter == WRITE, &data, &eof)) activate(n);
         break;
     }
     case MACHPORT: {
@@ -239,7 +249,7 @@ static i32 attach(Note *n, const Event *e)
         arm(n, e->data);
         return 0;
     case USER: return 0;
-    case VNODE: case -9: case -12: case -14: case -13: return 0;
+    case VNODE: case -9: case -12: case -14: return 0;
     default: return EINVAL;
     }
     list = home(n);
@@ -396,7 +406,7 @@ static i32 change(Kq *q, Event *e, bool *skip)
     }
     if (enabling) {
         n->off = false;
-        if (n->active || n->doomed || n->filter == READ || n->filter == WRITE || (n->filter == MACHPORT && n->obj && port_ready(n->obj))) activate(n);
+        if (n->active || n->doomed || n->filter == READ || n->filter == WRITE || n->filter == SOCKET || (n->filter == MACHPORT && n->obj && port_ready(n->obj))) activate(n);
     }
     return 0;
 }
@@ -465,6 +475,16 @@ static bool collect(Note *n, Event *e, Space *sp)
         if (!file_ready(n->obj, n->filter == WRITE, &e->data, &eof)) return false;
         if (eof) e->flags |= END;
         e->fflags = 0;
+        return true;
+    }
+    case SOCKET: {
+        if (!n->obj) return false;
+        const Sock *s = ((File *)n->obj)->obj;
+        e->fflags = sock_state(s) & n->fflags & ~(u32)n->saved;
+        if (!e->fflags) return false;
+        n->saved |= e->fflags;
+        e->data = s->error ? s->error : s->ready && !s->shut_write ? 1 : 2;
+        if (s->error) e->flags |= END;
         return true;
     }
     case MACHPORT: return take_port(n, e, sp);

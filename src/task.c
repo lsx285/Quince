@@ -640,7 +640,7 @@ static void spawn_host(HANDLE job)
     CloseHandle(pi.hThread);
 }
 
-static void host_thread(void)
+void kernel_thread(void)
 {
     self = thread_alloc(K->kernel);
     self->sigmask = ~0u;
@@ -650,7 +650,7 @@ static DWORD WINAPI boot(void *arg)
 {
     (void)arg;
     lock();
-    host_thread();
+    kernel_thread();
     unlock();
     char *argv[] = {"/sbin/launchd", nullptr}, *env[] = {nullptr};
     u32 pid;
@@ -680,6 +680,16 @@ static void clear_shm(void)
     FindClose(h);
 }
 
+static void describe_network(void)
+{
+    wchar_t path[MAX_PATH * 2];
+    swprintf(path, countof(path), L"%ls\\private\\var\\run\\quince.network", root_dir);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) die("cannot write %ls (%lu)", path, GetLastError());
+    net_describe(h);
+    CloseHandle(h);
+}
+
 static void open_log(void)
 {
     char path[MAX_PATH * 3];
@@ -699,7 +709,7 @@ void server_main(const wchar_t *dir)
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
     lock();
-    host_thread();
+    kernel_thread();
     task = K->kernel;
     K->server = task->winpid = GetCurrentProcessId();
     K->idle = nullptr;
@@ -708,6 +718,8 @@ void server_main(const wchar_t *dir)
     u64 busy = mach_time();
     wake_all(&K->stopping);
     open_log();
+    describe_network();
+    net_start();
     clear_shm();
     task->traced = trace = GetEnvironmentVariableW(L"QUINCE_TRACE", nullptr, 0);
     CloseHandle(CreateThread(nullptr, 0, boot, nullptr, 0, nullptr));
@@ -744,7 +756,7 @@ static DWORD WINAPI pump_in(void *arg)
     u8 *buf = malloc(65536);
     DWORD n;
     lock();
-    host_thread();
+    kernel_thread();
     unlock();
     while (ReadFile(h, buf, 65536, &n, nullptr) && n)
         if (sock_write(f, buf, n, 0x80000).err) break;
@@ -764,7 +776,7 @@ static DWORD WINAPI pump_out(void *arg)
     Pump *p = arg;
     u8 *buf = malloc(65536);
     lock();
-    host_thread();
+    kernel_thread();
     unlock();
     for (;;) {
         Ret r = sock_read(p->f, buf, 65536, 0);
@@ -850,7 +862,7 @@ int client_main(const wchar_t *dir, bool root, char **argv)
     vfs_init(dir);
     kernel_open();
     lock();
-    host_thread();
+    kernel_thread();
     unlock();
     need_server(root_dir);
     lock();

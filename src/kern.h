@@ -27,6 +27,7 @@ typedef struct Entry Entry;
 typedef struct File File;
 typedef struct FileLock FileLock;
 typedef struct Sock Sock;
+typedef struct Net Net;
 typedef struct Pty Pty;
 typedef struct Note Note;
 typedef struct Kq Kq;
@@ -184,6 +185,7 @@ typedef struct {
     Task *kernel, *init, *console;
     Host *idle;
     u32 nidle, server, polls, hosts_starting;
+    HANDLE net;
     bool stopping;
     Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[16];
     struct Memory *hid_memory;
@@ -218,6 +220,7 @@ extern thread_local Thread *self;
 extern Starts starts;
 
 void kernel_open(void);
+void kernel_thread(void);
 void set_port(Port **at, Port *p);
 Task *task_new(Task *parent);
 void task_cleanup(Task *t, u32 status);
@@ -343,10 +346,11 @@ typedef struct Chunk {
     struct Chunk *next;
     u32 at, len, cap, nfiles;
     File **files;
-    struct Sock *from;
+    u8 addr[28];
     u8 data[];
 } Chunk;
 
+enum { PF_INET_BSD = 2, PF_INET6_BSD = 30, NET_ROOM = 1 << 18 };
 enum { SOCK_PIPE, SOCK_STREAM, SOCK_DGRAM, SOCK_TTY };
 struct Sock {
     u32 type, refs, users, queued, limit, pid;
@@ -357,7 +361,9 @@ struct Sock {
     Chunk *head, *tail;
     Note *notes;
     Pty *pty;
-    bool lines;
+    bool lines, ready, connecting, kicked, stalled;
+    u8 family, control, here[28], there[28];
+    Net *net;
     u64 ino;
     char name[108];
 };

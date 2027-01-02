@@ -50,6 +50,16 @@ static void add_line(const wchar_t *root, const wchar_t *file, const char *line)
     CloseHandle(h);
 }
 
+static void write_text(const wchar_t *root, const wchar_t *file, const char *text)
+{
+    wchar_t path[MAX_PATH];
+    swprintf(path, countof(path), L"%ls\\%ls", root, file);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD done;
+    if (h == INVALID_HANDLE_VALUE || !WriteFile(h, text, (DWORD)strlen(text), &done, nullptr)) die("cannot write %ls (%lu)", path, GetLastError());
+    CloseHandle(h);
+}
+
 static void add_user(const wchar_t *root)
 {
     static const char record[] =
@@ -63,12 +73,18 @@ static void add_user(const wchar_t *root)
         "<key>shell</key><array><string>/bin/zsh</string></array>"
         "<key>generateduid</key><array><string>51554E43-4500-4000-8000-0000000001F5</string></array>"
         "</dict></plist>\n";
-    wchar_t path[MAX_PATH];
-    swprintf(path, countof(path), L"%ls\\private\\var\\db\\dslocal\\nodes\\Default\\users\\quince.plist", root);
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    DWORD done;
-    if (h == INVALID_HANDLE_VALUE || !WriteFile(h, record, sizeof record - 1, &done, nullptr)) die("cannot write %ls (%lu)", path, GetLastError());
-    CloseHandle(h);
+    write_text(root, L"private\\var\\db\\dslocal\\nodes\\Default\\users\\quince.plist", record);
+}
+
+static void add_network(const wchar_t *root)
+{
+    write_text(root, L"System\\Library\\LaunchDaemons\\quince.network.plist",
+               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+               "<key>Label</key><string>quince.network</string>"
+               "<key>ProgramArguments</key><array><string>/usr/sbin/scutil</string></array>"
+               "<key>StandardInPath</key><string>/private/var/run/quince.network</string>"
+               "<key>RunAtLoad</key><true/>"
+               "</dict></plist>\n");
 }
 
 static void switch_off(const wchar_t *path)
@@ -119,7 +135,7 @@ static void keep_programs(const wchar_t *root)
         L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
         L"com.apple.coreservicesd", L"com.apple.bsd.dirhelper", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated",
         L"com.apple.configd", L"com.apple.containermanagerd.system", L"com.apple.FileCoordination", L"com.apple.iconservices.iconservicesagent", L"com.apple.iconservices.iconservicesd", L"com.apple.coreservices.appleevents", L"com.apple.coreservices.launchservicesd", L"com.apple.diskarbitrationd", L"com.apple.runningboardd",
-        L"com.apple.tccd.system", L"com.apple.xpc.roleaccountd", L"com.apple.WindowServer"};
+        L"com.apple.tccd.system", L"com.apple.xpc.roleaccountd", L"com.apple.WindowServer", L"com.apple.mDNSResponder", L"com.apple.mDNSResponderHelper"};
     static const wchar_t *const agents[] = {
         L"com.apple.cfprefsd.xpc.agent", L"com.apple.containermanagerd", L"com.apple.coreservices.sharedfilelistd", L"com.apple.coreservices.uiagent", L"com.apple.csuseragent",
         L"com.apple.distnoted.xpc.agent", L"com.apple.fontd.useragent", L"com.apple.iconservices.iconservicesagent", L"com.apple.lsd", L"com.apple.nsurlsessiond", L"com.apple.pboard",
@@ -170,5 +186,6 @@ void prepare(const wchar_t *dir)
     add_line(root, L"master.passwd", "quince:*:501:20::0:0:Quince:/Users/quince:/bin/zsh\n");
     add_user(root);
     keep_programs(root);
+    add_network(root);
     cache_prepare(dir);
 }

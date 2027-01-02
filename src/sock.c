@@ -1,6 +1,8 @@
 #include "file.h"
 
-enum { PF_SYSTEM = 32, SYSPROTO_EVENT = 1, MSG_PEEK = 2, MSG_WAITALL = 0x40, MSG_DONTWAIT = 0x80, SIGPIPE = 13, ROOM = 65536 };
+enum { PF_SYSTEM = 32, SYSPROTO_EVENT = 1, MSG_PEEK = 2, MSG_WAITALL = 0x40, MSG_DONTWAIT = 0x80, SIGPIPE = 13, ROOM = 65536, SOCKET_NOTE = -13 };
+enum { KERNEL_CONTROL = 2, PF_ROUTE = 17, SOURCES = 1, STATISTICS, ROUTES };
+enum { S_RESET = 1, S_READ_CLOSED = 2, S_WRITE_CLOSED = 4, S_TIMEOUT = 8, S_RESUMED = 0x80, S_CONNECTED = 0x800, S_DISCONNECTED = 0x1000 };
 
 static Ret ok(u64 v) { return (Ret){.v0 = v}; }
 static Ret fail(i32 e) { return (Ret){.err = e}; }
@@ -31,6 +33,12 @@ void sock_pair(Sock *a, Sock *b)
     b->peer = a;
     a->refs++;
     b->refs++;
+}
+
+static void nudge(Sock *s)
+{
+    Sock *p = s->peer;
+    if (p && p->stalled && s->queued <= s->limit / 2) p->stalled = false, net_kick(p);
 }
 
 static void chunk_free(Chunk *c)
@@ -77,9 +85,9 @@ static void shut(Sock *s)
         wake_all(&s->queued);
         fire(p, -1);
         fire(p, -2);
+        if (p->net) net_kick(p);
         sock_unref(p);
     }
-    note_detach_all(&s->notes);
 }
 
 void sock_shut(Sock *s)
@@ -98,9 +106,22 @@ void sock_wake(Sock *s)
 {
     wake_all(s);
     fire(s, -1);
+    fire(s, -2);
+    fire(s, SOCKET_NOTE);
 }
 
-static bool at_end(const Sock *s) { return s->shut_read || !s->peer || s->peer->closed || s->peer->shut_write; }
+static bool unready(const Sock *s) { return s->family && !s->ready; }
+static bool at_end(const Sock *s) { return !unready(s) && (s->shut_read || !s->peer || s->peer->closed || s->peer->shut_write); }
+
+u32 sock_state(const Sock *s)
+{
+    u32 v = S_RESUMED | (s->error == ETIMEDOUT ? S_TIMEOUT : s->error == ECONNRESET ? S_RESET : 0);
+    if (s->type == SOCK_DGRAM) return v | (s->there[1] ? S_CONNECTED : 0);
+    if (unready(s) || (!s->family && !s->peer)) return v;
+    if (at_end(s) && !s->head) v |= S_READ_CLOSED;
+    if (s->shut_write) v |= S_WRITE_CLOSED;
+    return v | (v & S_READ_CLOSED && v & S_WRITE_CLOSED ? S_DISCONNECTED : S_CONNECTED);
+}
 
 static i32 push(Sock *to, const void *buf, u64 n, File **files, u32 nfiles)
 {
@@ -154,6 +175,7 @@ static i32 wait_data(Sock *s, bool block)
             s->error = 0;
             return e;
         }
+        if (unready(s)) return ENOTCONN;
         if (at_end(s) && s->type != SOCK_DGRAM) return 0;
         if (!block) return EAGAIN;
         i32 r = sleep_on(s, FOREVER);
@@ -162,14 +184,14 @@ static i32 wait_data(Sock *s, bool block)
     return 0;
 }
 
-static u64 take(Sock *s, u8 *buf, u64 n, bool peek)
+u64 sock_take(Sock *s, u8 *buf, u64 n, bool peek)
 {
     u64 got = 0;
-    for (Chunk *c = s->head, *next; c && got < n; c = next) {
+    for (Chunk *c = s->head, *next; c && (got < n || !c->len); c = next) {
         next = c->next;
         if (got && c->nfiles) break;
         u32 part = (u32)min(n - got, (u64)c->len);
-        memcpy(buf + got, c->data + c->at, part);
+        if (buf) memcpy(buf + got, c->data + c->at, part);
         got += part;
         if (!peek) {
             c->at += part;
@@ -180,9 +202,10 @@ static u64 take(Sock *s, u8 *buf, u64 n, bool peek)
         }
         if (s->type == SOCK_DGRAM || s->lines) break;
     }
-    if (got && !peek) {
+    if (!peek) {
         wake_all(&s->queued);
         if (s->peer) fire(s->peer, -2);
+        nudge(s);
     }
     return got;
 }
@@ -193,27 +216,50 @@ Ret sock_read(File *f, void *buf, u64 n, u32 flags)
     if (!n) return ok(0);
     lock();
     i32 err = wait_data(s, !(f->flags & O_NONBLOCK || flags & MSG_DONTWAIT));
-    u64 got = err ? 0 : take(s, buf, n, flags & MSG_PEEK);
+    u64 got = err ? 0 : sock_take(s, buf, n, flags & MSG_PEEK);
     while (!err && flags & MSG_WAITALL && got < n && !at_end(s)) {
         err = wait_data(s, true);
-        if (!err) got += take(s, (u8 *)buf + got, n - got, false);
+        if (!err) got += sock_take(s, (u8 *)buf + got, n - got, false);
     }
     unlock();
     return got ? ok(got) : err ? fail(err) : ok(0);
 }
 
-static Ret send_files(File *f, const void *buf, u64 n, u32 flags, File **files, u32 nfiles)
+static Ret control_send(Sock *s, const u8 *buf, u64 n)
+{
+    u8 reply[256] = {};
+    u32 size = 16;
+    if (s->control == SOURCES) size = n < 36 ? 0 : net_source(buf, reply);
+    else if (s->control == ROUTES) size = net_route(buf, n, reply, sizeof reply);
+    else if (n >= 16) memcpy(reply, buf, 8), reply[12] = 16;
+    lock();
+    if (size) push(s, reply, size, nullptr, 0);
+    unlock();
+    return ok(n);
+}
+
+Ret sock_control(Sock *s, u64 arg)
+{
+    u32 id = 0;
+    const char *name = (const char *)arg + 4;
+    if (!strcmp(name, "com.apple.netsrc")) id = SOURCES;
+    else if (!strcmp(name, "com.apple.network.statistics")) id = STATISTICS;
+    *(u32 *)arg = id;
+    return s->control && id ? ok(0) : fail(ENOENT);
+}
+
+static Ret send_files(File *f, const void *buf, u64 n, u32 flags, File **files, u32 nfiles, const u8 *to)
 {
     Sock *s = f->obj;
+    if (s->control) return control_send(s, buf, n);
     u64 done = 0;
     i32 err = 0;
     lock();
     do {
         Sock *p = s->peer;
-        if (!p || p->closed || s->shut_write || p->shut_read) {
-            err = p || s->type == SOCK_PIPE || s->type == SOCK_STREAM ? EPIPE : ENOTCONN;
-            break;
-        }
+        if (!p || p->closed || s->shut_write || p->shut_read) err = p || s->type == SOCK_PIPE || s->type == SOCK_STREAM ? EPIPE : ENOTCONN;
+        if (unready(s)) err = ENOTCONN;
+        if (err) break;
         u64 part = min(n - done, (u64)ROOM);
         if (p->queued && p->queued + (s->type == SOCK_DGRAM || part <= 512 ? part : 1) > p->limit) {
             if (s->type == SOCK_DGRAM) err = ENOBUFS;
@@ -223,6 +269,8 @@ static Ret send_files(File *f, const void *buf, u64 n, u32 flags, File **files, 
         }
         if (s->type != SOCK_DGRAM) part = min(part, (u64)(p->limit - p->queued));
         push(p, (const u8 *)buf + done, part, files, nfiles);
+        if (to) memcpy(p->tail->addr, to, sizeof p->tail->addr);
+        if (p->net) net_kick(p);
         files = nullptr;
         nfiles = 0;
         done += part;
@@ -232,12 +280,12 @@ static Ret send_files(File *f, const void *buf, u64 n, u32 flags, File **files, 
     return done || !err ? ok(done) : fail(err);
 }
 
-Ret sock_write(File *f, const void *buf, u64 n, u32 flags) { return n ? send_files(f, buf, n, flags, nullptr, 0) : ok(0); }
+Ret sock_write(File *f, const void *buf, u64 n, u32 flags) { return n ? send_files(f, buf, n, flags, nullptr, 0, nullptr) : ok(0); }
 
 u64 sock_space(const Sock *s, bool *eof)
 {
     *eof = at_end(s);
-    return !s->peer || s->peer->queued >= s->peer->limit ? 0 : s->peer->limit - s->peer->queued;
+    return !s->peer || unready(s) || s->peer->queued >= s->peer->limit ? 0 : s->peer->limit - s->peer->queued;
 }
 
 static File *socket_of(i32 fd, i32 *err)
@@ -255,7 +303,7 @@ static Ret new_fd(Sock *s, u32 kind, u32 flags)
 
 static i32 address(const u8 *sa, u32 len, char *real, bool follow)
 {
-    if (len < 3 || sa[1] != 1) return sa[1] == 2 || sa[1] == 30 ? ENETUNREACH : EAFNOSUPPORT;
+    if (len < 3 || sa[1] != 1) return EAFNOSUPPORT;
     char path[256] = {};
     memcpy(path, sa + 2, min(len - 2, sizeof path - 1));
     return path_at(AT_FDCWD, path, follow, real);
@@ -271,7 +319,6 @@ static Sock *named(const char *real)
 static Ret bind_name(Sock *s, const u8 *sa, u32 len)
 {
     char real[1024];
-    if (sa[1] == 2 || sa[1] == 30) return ok(0);
     i32 err = address(sa, len, real, true);
     if (err) return fail(err);
     HANDLE h = vfs_open_real(real, FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA, FILE_CREATE, FILE_NON_DIRECTORY_FILE, 0140755, &err);
@@ -284,6 +331,16 @@ static Ret bind_name(Sock *s, const u8 *sa, u32 len)
     K->names = s;
     unlock();
     return ok(0);
+}
+
+void sock_pend(Sock *l, Sock *s)
+{
+    Sock **p = &l->pending;
+    while (*p) p = &(*p)->pending_next;
+    *p = s;
+    l->npending++;
+    wake_all(l);
+    fire(l, -1);
 }
 
 static Ret connect_to(Sock *s, const u8 *sa, u32 len)
@@ -302,15 +359,16 @@ static Ret connect_to(Sock *s, const u8 *sa, u32 len)
         strcpy(n->name, "");
         n->pid = l->pid;
         sock_pair(s, n);
-        Sock **p = &l->pending;
-        while (*p) p = &(*p)->pending_next;
-        *p = n;
-        l->npending++;
-        wake_all(l);
-        fire(l, -1);
+        sock_pend(l, n);
     }
     unlock();
     return err ? fail(err) : ok(0);
+}
+
+static void give_address(const u8 *a, u64 sa, u64 len)
+{
+    memcpy((void *)sa, a, min(*(u32 *)len, (u32)a[0]));
+    *(u32 *)len = a[0];
 }
 
 static Ret accept_from(File *f, u64 sa, u64 len)
@@ -324,19 +382,21 @@ static Ret accept_from(File *f, u64 sa, u64 len)
         l->pending = s->pending_next;
         s->pending_next = nullptr;
         l->npending--;
+        nudge(l);
     }
     unlock();
     if (err) return fail(err);
-    if (sa && len) {
-        u8 a[16] = {16, 1};
-        memcpy((void *)sa, a, min(*(u32 *)len, 16u));
-        *(u32 *)len = 16;
-    }
+    if (sa && len) give_address(s->family ? s->there : (u8[16]){16, 1}, sa, len);
     return new_fd(s, F_SOCKET, 2);
 }
 
-static Ret name_to(const Sock *s, u64 sa, u64 len)
+static Ret name_to(const Sock *s, const u8 *net, u64 sa, u64 len)
 {
+    if (net) {
+        u8 none[28] = {s->family == PF_INET_BSD ? 16 : 28, s->family};
+        give_address(net[1] ? net : none, sa, len);
+        return ok(0);
+    }
     u8 a[110] = {0, 1};
     if (s && s->name[0]) a[2] = '/', strncpy((char *)a + 3, s->name, 104);
     u32 n = s && s->name[0] ? 2 + (u32)strlen((char *)a + 2) + 1 : 16;
@@ -355,6 +415,18 @@ typedef struct {
     u32 ncontrol;
     i32 flags;
 } Header;
+
+static Ret send_to(File *f, const void *buf, u64 n, u32 flags, File **files, u32 nfiles, const u8 *sa, u32 len)
+{
+    Sock *s = f->obj;
+    u8 to[28] = {};
+    if (sa && s->family) memcpy(to, sa, min(len, sizeof to));
+    else if (sa && !s->peer) {
+        Ret r = connect_to(s, sa, len);
+        if (r.err) return r;
+    }
+    return send_files(f, buf, n, flags, files, nfiles, to[1] && s->type == SOCK_DGRAM ? to : nullptr);
+}
 
 static Ret send_msg(File *f, const Header *h, u32 flags)
 {
@@ -380,8 +452,7 @@ static Ret send_msg(File *f, const Header *h, u32 flags)
             if (s) files[i] = file_export(s);
         }
     }
-    if (h->name && !((Sock *)f->obj)->peer) connect_to(f->obj, (const u8 *)h->name, h->namelen);
-    Ret r = send_files(f, buf, total, flags, files, nfiles);
+    Ret r = send_to(f, buf, total, flags, files, nfiles, (const u8 *)h->name, h->namelen);
     free(buf);
     return r;
 }
@@ -406,7 +477,9 @@ static Ret receive_msg(File *f, Header *h, u32 flags)
     if (err) return fail(err);
     u8 *buf = malloc(total + 1);
     lock();
-    u64 got = take(s, buf, total, flags & MSG_PEEK);
+    u8 from[28] = {};
+    if (s->head) memcpy(from, s->head->addr, sizeof from);
+    u64 got = sock_take(s, buf, total, flags & MSG_PEEK);
     unlock();
     for (u32 i = 0; i < h->niov && at < got; i++) {
         u64 n = min(iov[i * 2 + 1], got - at);
@@ -432,13 +505,18 @@ static Ret receive_msg(File *f, Header *h, u32 flags)
     if (n) c[0] = 12 + n * 4, c[1] = 0xFFFF, c[2] = 1;
     h->ncontrol = n ? 12 + n * 4 : 0;
     h->flags = 0;
-    if (h->name) h->namelen = 0;
+    if (h->name) give_address(from, h->name, (u64)&h->namelen);
     return ok(got);
 }
 
 static Ret option(Sock *s, u32 level, u32 name, u64 val, u64 len)
 {
     u32 v = 0;
+    bool own = level == 0xFFFF && (name == 0x1007 || name == 0x1008 || name == 0x1020);
+    if (s->family && !own) {
+        i32 err = net_get(s, level, name, (void *)val, (u32 *)len);
+        return err ? fail(err) : ok(0);
+    }
     if (level == 0) {
         u32 pid = s->peer ? s->peer->pid : 0;
         if (name == 1) {
@@ -468,11 +546,20 @@ static Ret shutdown_sock(Sock *s, u32 how)
     Sock *p = s->peer;
     if (how != 1) s->shut_read = true;
     if (how) s->shut_write = true;
-    wake_all(s);
-    fire(s, -1);
-    if (p) wake_all(p), wake_all(&p->queued), fire(p, -1), fire(p, -2);
+    sock_wake(s);
+    if (p) wake_all(&p->queued), sock_wake(p);
+    if (p && p->net) net_kick(p);
     unlock();
     return p ? ok(0) : fail(ENOTCONN);
+}
+
+static Ret start_connect(File *f, const u8 *sa, u32 len)
+{
+    Sock *s = f->obj;
+    if (s->control) return s->control = (u8)rd32(sa + 4), ok(0);
+    if (!s->family) return connect_to(s, sa, len);
+    i32 err = net_connect(s, sa, len, !(f->flags & O_NONBLOCK));
+    return err ? fail(err) : ok(0);
 }
 
 Ret sock_call(u32 n, const u64 *a, bool *known)
@@ -481,10 +568,19 @@ Ret sock_call(u32 n, const u64 *a, bool *known)
     File *f;
     switch (n) {
     case 97:
-        bool events = a[0] == PF_SYSTEM && a[2] == SYSPROTO_EVENT;
-        if (a[0] != 1 && a[0] != 2 && a[0] != 30 && !events) return fail(EAFNOSUPPORT);
+        bool events = a[0] == PF_SYSTEM && (a[2] == SYSPROTO_EVENT || a[2] == KERNEL_CONTROL);
+        Sock *s;
+        if (a[0] == PF_INET_BSD || a[0] == PF_INET6_BSD) {
+            if (a[1] != SOCK_STREAM && a[1] != SOCK_DGRAM) return fail(EPERM);
+            err = net_open((u32)a[0], (u32)a[1], (u32)a[2], &s);
+            if (err) return sock_close(s), fail(err);
+            return new_fd(s, F_SOCKET, 2);
+        }
+        if (a[0] != 1 && a[0] != PF_ROUTE && !events) return fail(EAFNOSUPPORT);
         lock();
-        Sock *s = sock_new(a[1] == 2 || events ? SOCK_DGRAM : SOCK_STREAM);
+        s = sock_new(a[1] == 2 || events || a[0] == PF_ROUTE ? SOCK_DGRAM : SOCK_STREAM);
+        if (a[0] == PF_ROUTE) s->control = ROUTES;
+        if (events && a[2] == KERNEL_CONTROL) s->control = KERNEL_CONTROL;
         unlock();
         return new_fd(s, F_SOCKET, 2);
     case 135: {
@@ -498,32 +594,62 @@ Ret sock_call(u32 n, const u64 *a, bool *known)
     }
     case 27: case 401: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : receive_msg(f, (Header *)a[1], (u32)a[2]);
     case 28: case 402: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : send_msg(f, (const Header *)a[1], (u32)a[2]);
-    case 29: case 403:
+    case 29: case 403: {
         if (f = socket_of((i32)a[0], &err), err) return fail(err);
-        if (a[5]) *(u32 *)a[5] = 0;
         vm_touch((void *)a[1], a[2]);
+        if (a[4] && a[5]) {
+            u64 iov[2] = {a[1], a[2]};
+            Header h = {.name = a[4], .namelen = *(u32 *)a[5], .iov = (u64)iov, .niov = 1};
+            Ret r = receive_msg(f, &h, (u32)a[3]);
+            if (!r.err) *(u32 *)a[5] = h.namelen;
+            return r;
+        }
         return sock_read(f, (void *)a[1], a[2], (u32)a[3]);
-    case 133: case 413: {
+    }
+    case 133: case 413:
+        if (f = socket_of((i32)a[0], &err), err) return fail(err);
+        vm_touch((void *)a[1], a[2]);
+        return send_to(f, (void *)a[1], a[2], (u32)a[3], nullptr, 0, (const u8 *)a[4], (u32)a[5]);
+    case 30: case 404: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : accept_from(f, a[1], a[2]);
+    case 31: case 32: {
         if (f = socket_of((i32)a[0], &err), err) return fail(err);
         Sock *k = f->obj;
-        if (a[4] && !k->peer) {
-            Ret r = connect_to(k, (const u8 *)a[4], (u32)a[5]);
-            if (r.err) return r;
-        }
-        vm_touch((void *)a[1], a[2]);
-        return sock_write(f, (void *)a[1], a[2], (u32)a[3]);
+        bool far_end = n == 31;
+        if (far_end && (!k->peer || (k->family && !k->there[1]))) return fail(ENOTCONN);
+        return name_to(far_end ? k->peer : k, k->family ? far_end ? k->there : k->here : nullptr, a[1], a[2]);
     }
-    case 30: case 404: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : accept_from(f, a[1], a[2]);
-    case 31: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : ((Sock *)f->obj)->peer ? name_to(((Sock *)f->obj)->peer, a[1], a[2]) : fail(ENOTCONN);
-    case 32: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : name_to(f->obj, a[1], a[2]);
-    case 98: case 409: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : connect_to(f->obj, (const u8 *)a[1], (u32)a[2]);
-    case 104: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : bind_name(f->obj, (const u8 *)a[1], (u32)a[2]);
-    case 105: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : ok(0);
-    case 106:
+    case 98: case 409:
         if (f = socket_of((i32)a[0], &err), err) return fail(err);
-        ((Sock *)f->obj)->listening = true;
-        ((Sock *)f->obj)->backlog = (u32)a[1];
+        return start_connect(f, (const u8 *)a[1], (u32)a[2]);
+    case 447: {
+        const u64 *e = (const u64 *)a[1];
+        if (f = socket_of((i32)a[0], &err), err) return fail(err);
+        Ret r = start_connect(f, (const u8 *)e[3], (u32)e[4]);
+        if (a[7]) *(u32 *)a[7] = 1;
+        if (a[6]) *(u64 *)a[6] = 0;
+        if (r.err || !a[4]) return r;
+        r = send_msg(f, &(Header){.iov = a[4], .niov = (u32)a[5]}, 0);
+        if (!r.err && a[6]) *(u64 *)a[6] = r.v0;
+        return r.err ? r : ok(0);
+    }
+    case 448: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : shutdown_sock(f->obj, 2);
+    case 104:
+        if (f = socket_of((i32)a[0], &err), err) return fail(err);
+        if (!((Sock *)f->obj)->family) return bind_name(f->obj, (const u8 *)a[1], (u32)a[2]);
+        err = net_bind(f->obj, (const u8 *)a[1], (u32)a[2]);
+        return err ? fail(err) : ok(0);
+    case 105:
+        if (f = socket_of((i32)a[0], &err), err) return fail(err);
+        err = ((Sock *)f->obj)->family ? net_set(f->obj, (u32)a[1], (u32)a[2], (const void *)a[3], (u32)a[4]) : 0;
+        return err ? fail(err) : ok(0);
+    case 106: {
+        if (f = socket_of((i32)a[0], &err), err) return fail(err);
+        Sock *k = f->obj;
+        if (k->family) return err = net_listen(k, (u32)a[1]), err ? fail(err) : ok(0);
+        k->listening = true;
+        k->backlog = (u32)a[1];
         return ok(0);
+    }
     case 118: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : option(f->obj, (u32)a[1], (u32)a[2], a[3], a[4]);
     case 134: return (f = socket_of((i32)a[0], &err), err) ? fail(err) : shutdown_sock(f->obj, (u32)a[1]);
     }

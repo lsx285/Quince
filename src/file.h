@@ -64,10 +64,30 @@ Ret sock_read(File *f, void *buf, u64 n, u32 flags);
 Ret sock_write(File *f, const void *buf, u64 n, u32 flags);
 Ret sock_call(u32 n, const u64 *a, bool *known);
 u64 sock_space(const Sock *s, bool *eof);
+u32 sock_state(const Sock *s);
 void sock_push(Sock *to, const void *buf, u64 n);
 void sock_wake(Sock *s);
 void sock_flush(Sock *s);
 void sock_shut(Sock *s);
+u64 sock_take(Sock *s, u8 *buf, u64 n, bool peek);
+void sock_pend(Sock *l, Sock *s);
+
+void net_start(void);
+Ret net_list(const u32 *mib, u64 old, u64 len);
+Ret net_control(u32 cmd, u64 arg);
+void net_describe(HANDLE to);
+u32 net_route(const u8 *request, u64 n, u8 *reply, u32 room);
+u32 net_source(const u8 *request, u8 *reply);
+Ret sock_control(Sock *s, u64 arg);
+Ret path_open(void);
+Ret path_act(const u64 *a);
+void net_kick(Sock *p);
+i32 net_open(u32 family, u32 type, u32 protocol, Sock **out);
+i32 net_bind(Sock *s, const u8 *sa, u32 len);
+i32 net_listen(Sock *s, u32 backlog);
+i32 net_connect(Sock *s, const u8 *sa, u32 len, bool wait);
+i32 net_set(Sock *s, u32 level, u32 name, const void *data, u32 size);
+i32 net_get(Sock *s, u32 level, u32 name, void *data, u32 *size);
 
 bool tty_name(const char *name);
 File *tty_open(const char *name, u32 flags, i32 *err);
@@ -80,6 +100,7 @@ Ret tty_control(File *f, u32 cmd, u64 arg);
 
 Ret event_call(Cpu *c, u32 n, const u64 *a, bool *known);
 void kq_close(Kq *q);
+void notes_forget(File *f, i32 fd);
 u64 pool_timers(Task *t);
 bool file_ready(File *f, bool write, i64 *data, bool *eof);
 

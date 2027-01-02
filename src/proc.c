@@ -214,6 +214,7 @@ static Ret sysctl(const u32 *mib, u32 n, u64 old, u64 len, u64 new, u64 newlen)
     if (n == 2 && mib[0] == 1 && mib[1] == 59) return give(old, len, &(u64){ARENA_HI - (56 << 20)}, 8);
     if (n == 3 && mib[0] == 1 && (mib[1] == 49 || mib[1] == 38)) return process_args(mib[2], old, len);
     if (n >= 3 && mib[0] == 1 && mib[1] == 14) return process_list(mib[2], n > 3 ? mib[3] : 0, old, len);
+    if (n == 6 && mib[0] == 4 && mib[1] == 17) return net_list(mib, old, len);
     for (u32 i = 0; i < countof(nodes) && n == 2; i++)
         if (nodes[i].mib0 && nodes[i].mib0 == mib[0] && nodes[i].mib1 == mib[1]) return give_node(&nodes[i], old, len);
     tracef("sysctl %u.%u (%u) is missing\n", mib[0], n > 1 ? mib[1] : 0, n);
@@ -679,6 +680,8 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
         snprintf(path, sizeof path, "/.vol/%u/%llu", *(const u32 *)a[0], *(const u64 *)a[1]);
         return do_open(AT_FDCWD, path, (u32)a[2], 0);
     }
+    case 501: return path_open();
+    case 502: return path_act(a);
     case 500: return file_random(a[0], a[1]);
     case 521: tracef("abort: %s\n", (const char *)a[4]); dump(c); task_exit(6);
     case 550: return map_with_linking((const u8 *)a[0], (u32)a[1], (const u8 *)a[2], (u32)a[3]);

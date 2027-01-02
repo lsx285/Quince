@@ -79,6 +79,7 @@ HANDLE server(void)
 void file_drop(File *f)
 {
     if (--f->refs) return;
+    notes_forget(f, -1);
     if (f->away && f->h) DuplicateHandle(server(), f->h, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
     if (f->kind == F_KQUEUE) kq_close(f->obj);
     else if (f->obj) sock_close(f->obj);
@@ -153,6 +154,7 @@ i32 fd_put(i32 fd, File *f, bool cloexec)
     lock();
     grow((u32)fd);
     File *old = task->fds[fd].f;
+    if (old) notes_forget(old, fd);
     f->refs++;
     task->fds[fd] = (Fd){f, cloexec};
     unlock();
@@ -164,7 +166,7 @@ i32 fd_close(i32 fd)
 {
     lock();
     File *f = fd >= 0 && fd < task->nfds ? task->fds[fd].f : nullptr;
-    if (f) task->fds[fd].f = nullptr;
+    if (f) task->fds[fd].f = nullptr, notes_forget(f, fd);
     if (f && f->open && f->open->ino) locks_drop(f->open->ino, task);
     unlock();
     if (!f) return EBADF;
@@ -786,6 +788,8 @@ static Ret ioctl(i32 fd, u32 cmd, u64 arg)
         return ok(0);
     }
     if ((cmd >> 8 & 0xFF) == 's' && !strcmp(f->path, "fsevents")) return ok(0);
+    if (f->kind == F_SOCKET && cmd == 0xC0644E03) return sock_control(f->obj, arg);
+    if (f->kind == F_SOCKET && (cmd >> 8 & 0xFF) == 'i') return net_control(cmd, arg);
     switch (cmd) {
     case 0x20006601: case 0x20006602: case 0x800C6502: return ok(0);
     case 0x4004667F: {
@@ -1035,13 +1039,14 @@ static Ret dup_to(i32 from, i32 to)
     return ok((u64)to);
 }
 
-static Ret make_pipe(void)
+static Ret make_pipe(u32 flags)
 {
     lock();
     Sock *r = sock_new(SOCK_PIPE), *w = sock_new(SOCK_PIPE);
     sock_pair(r, w);
     unlock();
-    i32 a = fd_add(file_new(nullptr, F_PIPE, 0, "", r), false, 0), b = fd_add(file_new(nullptr, F_PIPE, 1, "", w), false, 0);
+    bool gone = flags & O_CLOEXEC;
+    i32 a = fd_add(file_new(nullptr, F_PIPE, flags & O_NONBLOCK, "", r), gone, 0), b = fd_add(file_new(nullptr, F_PIPE, 1 | (flags & O_NONBLOCK), "", w), gone, 0);
     return b < 0 ? fail(EMFILE) : (Ret){.v0 = (u64)a, .v1 = (u64)b};
 }
 
@@ -1193,7 +1198,8 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 284: return access_list((const u8 *)a[0], a[1], (i32 *)a[2]);
     case 41: return (f = file_get(fd)) ? ok((u64)fd_add(f, false, 0)) : fail(EBADF);
     case 90: return dup_to(fd, (i32)a[1]);
-    case 42: return make_pipe();
+    case 42: return make_pipe(0);
+    case 148: return make_pipe((u32)a[1]);
     case 54: return ioctl(fd, (u32)a[1], a[2]);
     case 57: return make_link(p0, AT_FDCWD, p1);
     case 474: return make_link(p0, (i32)a[1], (const char *)a[2]);
