@@ -12,6 +12,7 @@ static Region *regions;
 static u32 count, cap;
 static const u64 zones[][2] = {{ARENA_LO, ARENA_HI}, {ARENA_HI, 0x5D0000000000}, {0x600000000000, GUEST_HI}};
 static SRWLOCK lock = SRWLOCK_INIT;
+enum : u64 { BIG = 16 << 20, PIECE = 128 << 20 };
 
 static DWORD win_prot(u32 prot, u32 kind)
 {
@@ -93,8 +94,16 @@ static bool back(Region *r)
     return p;
 }
 
+static void present(u32 i)
+{
+    if (!regions[i].absent) return;
+    regions[i].absent = false;
+    if (!back(&regions[i])) die("vm: cannot map %llx (%lu)", regions[i].start, GetLastError());
+}
+
 static void detach(Region *r, u64 a, u64 e)
 {
+    if (r->absent) return;
     HANDLE me = GetCurrentProcess();
     if (r->kind <= R_LAZY) {
         if (!VirtualFree((void *)a, e - a, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) die("vm: cannot free %llx-%llx (%lu)", a, e, GetLastError());
@@ -109,6 +118,14 @@ static void split_view(u32 i, u64 at)
     if (at <= r.start || at >= r.end) return;
     Region lo = r, hi = r;
     lo.end = hi.start = at;
+    if (r.absent) {
+        hi.off += at - r.start;
+        erase(i);
+        carve(lo.start, lo.end - lo.start);
+        insert(i, lo);
+        insert(i + 1, hi);
+        return;
+    }
     if (r.kind >= R_FILE) {
         u64 size = r.end - r.start;
         void *save = nullptr;
@@ -181,14 +198,14 @@ static void unmap_locked(u64 a, u64 e)
     }
 }
 
-static u64 find_free(u64 lo, u64 hi, u64 size)
+static u64 find_free(u64 lo, u64 hi, u64 size, u64 mask)
 {
-    u64 at = lo;
+    u64 at = (lo + mask) & ~mask;
     for (u32 i = find(lo); i < count && regions[i].start < hi; i++) {
         if (regions[i].start > at && regions[i].start - at >= size) return at;
-        at = max(at, regions[i].end);
+        at = max(at, (regions[i].end + mask) & ~mask);
     }
-    return hi - at >= size && at < hi ? at : 0;
+    return at < hi && hi - at >= size ? at : 0;
 }
 
 static bool range_free(u64 a, u64 e)
@@ -205,9 +222,9 @@ static bool in_arena(u64 a, u64 size)
 
 static bool add(u64 at, u64 size, u32 prot, u32 kind, HANDLE section, u64 off, u8 tag)
 {
-    Region r = {at, at + size, off, section, (u8)prot, PROT_R | PROT_W | PROT_X, (u8)kind, tag};
+    Region r = {at, at + size, off, section, (u8)prot, PROT_R | PROT_W | PROT_X, (u8)kind, tag, kind == R_FILE && size >= BIG};
     carve(at, size);
-    if (!back(&r)) {
+    if (!r.absent && !back(&r)) {
         if (trace) tracef("  vm: %llx+%llx kind %u prot %u off %llx failed (%lu)\n", at, size, kind, prot, off, GetLastError());
         u64 ga, ge;
         gap_around(at, &ga, &ge);
@@ -222,21 +239,25 @@ u64 vm_map(u64 at, u64 size, u32 prot, u32 flags, HANDLE section, u64 off, u64 l
 {
     size = page_up(size);
     if (!size || size > GUEST_HI) return 0;
+    u64 mask = flags >> VM_ALIGN ? (1ull << (flags >> VM_ALIGN)) - 1 : PAGE - 1;
     AcquireSRWLockExclusive(&lock);
-    bool ok = in_arena(at, size) && !(at & (PAGE - 1));
+    bool ok = in_arena(at, size) && !(at & mask);
     if (flags & VM_FIXED) {
         if (ok && flags & VM_OVERWRITE) unmap_locked(at, at + size);
         ok = ok && range_free(at, at + size);
         if (!ok) at = 0;
     } else if (!ok || !range_free(at, at + size)) {
-        at = ok ? find_free(at, zone_of(at)[1], size) : 0;
-        if (!at && size <= 4ull << 30) at = find_free(ARENA_ANY, ARENA_HI, size);
-        for (u32 i = 1; !at && i < countof(zones); i++) at = find_free(zones[i][0], zones[i][1], size);
+        at = ok ? find_free(at, zone_of(at)[1], size, mask) : 0;
+        if (!at && size <= 4ull << 30) at = find_free(ARENA_ANY, ARENA_HI, size, mask);
+        for (u32 i = 1; !at && i < countof(zones); i++) at = find_free(zones[i][0], zones[i][1], size, mask);
     }
     if (at && section) {
         u64 mapped = limit > off ? min(size, limit - off) : 0, whole = page_down(mapped);
         u32 kind = flags & VM_SHARED ? R_SHARED : R_FILE;
-        if (whole && !add(at, whole, prot, kind, section, off, tag)) at = 0;
+        for (u64 o = 0, n; at && o < whole; o += n) {
+            n = kind == R_FILE ? min(whole - o, PIECE) : whole;
+            if (!add(at + o, n, prot, kind, section, off + o, tag)) at = 0;
+        }
         if (at && whole < size) {
             if (!add(at + whole, size - whole, PROT_R | PROT_W, R_ANON, nullptr, 0, tag)) at = 0;
             else if (mapped > whole) {
@@ -298,6 +319,8 @@ i32 vm_protect(u64 at, u64 size, u32 prot)
         Region r = regions[i];
         u64 to = min(e, r.end);
         if (r.prot != prot) {
+            present(i);
+            if (r.prot & prot & PROT_X && prot & PROT_W) jit_changed(a, to);
             if (r.prot & PROT_X) jit_flush(a, to);
             protect_range(&r, a, to, prot);
             if (r.kind >= R_FILE) {
@@ -330,6 +353,15 @@ bool vm_fault(u64 at, bool write)
     bool ok = false;
     AcquireSRWLockShared(&lock);
     u32 i = find(at);
+    if (i < count && regions[i].start <= at && regions[i].absent) {
+        ReleaseSRWLockShared(&lock);
+        AcquireSRWLockExclusive(&lock);
+        i = find(at);
+        if (i < count && regions[i].start <= at) present(i);
+        ReleaseSRWLockExclusive(&lock);
+        AcquireSRWLockShared(&lock);
+        i = find(at);
+    }
     if (i < count && regions[i].start <= at && regions[i].prot & (write ? PROT_W : PROT_R | PROT_W)) {
         MEMORY_BASIC_INFORMATION m;
         VirtualQuery((void *)at, &m, sizeof m);
@@ -356,6 +388,7 @@ HANDLE vm_share(u64 at, u64 size, u64 *off)
     u64 next = at;
     for (; i + n < count && next < e && regions[i + n].start <= next; n++) next = regions[i + n].end;
     if (next < e) goto done;
+    for (u32 k = 0; k < n; k++) present(i + k);
     if (n == 1 && regions[i].kind == R_SHARED) {
         s = regions[i].section;
         *off = regions[i].off + at - regions[i].start;
@@ -397,6 +430,7 @@ bool vm_write(u64 at, const void *from, u64 size)
     for (u64 to; a < e; s += to - a, a = to) {
         u32 i = find(a);
         if (i == count || regions[i].start > a) break;
+        present(i);
         const Region *r = &regions[i];
         DWORD old;
         to = min(e, r->end);
@@ -404,6 +438,7 @@ bool vm_write(u64 at, const void *from, u64 size)
         memcpy((void *)a, s, to - a);
         VirtualProtect((void *)a, to - a, old, &old);
     }
+    jit_changed(at, a);
     jit_flush(at, a);
     ReleaseSRWLockExclusive(&lock);
     return a >= e;
@@ -442,7 +477,7 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
 {
     EXCEPTION_RECORD *r = e->ExceptionRecord;
     u64 kind = r->ExceptionInformation[0];
-    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && kind != EXCEPTION_EXECUTE_FAULT && vm_fault(r->ExceptionInformation[1], kind == EXCEPTION_WRITE_FAULT)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && kind != EXCEPTION_EXECUTE_FAULT && zone_of(r->ExceptionInformation[1]) && vm_fault(r->ExceptionInformation[1], kind == EXCEPTION_WRITE_FAULT)) return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -516,7 +551,8 @@ static void copy_region(const Region *r, HANDLE from)
     u64 size = r->end - r->start;
     DWORD old;
     if (r->kind == R_FILE) {
-        if (r->prot & PROT_X) return;
+        if (r->prot & PROT_X || r->absent) return;
+        present(find(r->start));
         u64 n = size / 4096;
         PSAPI_WORKING_SET_EX_INFORMATION *ws = malloc(n * sizeof *ws);
         for (u64 i = 0; i < n; i++) ws[i].VirtualAddress = (void *)(r->start + i * 4096);

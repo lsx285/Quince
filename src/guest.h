@@ -4,7 +4,7 @@
 enum {
     PAGE = 0x4000,
     PROT_R = 1, PROT_W = 2, PROT_X = 4,
-    VM_FIXED = 1, VM_SHARED = 2, VM_OVERWRITE = 4,
+    VM_FIXED = 1, VM_SHARED = 2, VM_OVERWRITE = 4, VM_ALIGN = 8,
 };
 #define ARENA_LO 0x100000000ull
 #define ARENA_ANY 0x380000000ull
@@ -19,6 +19,7 @@ typedef struct {
     u64 start, end, off;
     HANDLE section;
     u8 prot, max_prot, kind, tag;
+    bool absent;
 } Region;
 
 enum { R_ANON, R_LAZY, R_FILE, R_SHARED };
@@ -46,6 +47,7 @@ void load_shared(void);
 void vm_export(HANDLE to, Region **out, u32 *n, u32 *size);
 void vm_adopt(const Region *v, u32 n, HANDLE from);
 void cache_prepare(const wchar_t *dir);
+u64 cache_stamp(void);
 
 typedef struct {
     u64 v0, v1;

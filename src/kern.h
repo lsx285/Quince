@@ -2,7 +2,7 @@
 #include "guest.h"
 
 #define KERNEL_BASE 0x5F0000000000ull
-#define KERNEL_SIZE (4ull << 30)
+#define KERNEL_SIZE (1ull << 30)
 #define FOREVER (~0ull)
 
 enum { NAMES = 64, CHANNELS = 1024, THREADS = 16384, PTYS = 64 };
@@ -35,6 +35,11 @@ typedef struct Link Link;
 typedef struct Job Job;
 typedef struct Timer Timer;
 typedef struct Remote Remote;
+
+typedef struct {
+    u64 id[2];
+    HANDLE section, guard, file;
+} Stored;
 
 struct Port {
     u32 kind, refs, srights, sorights, qlimit, count, seqno, make_count;
@@ -199,6 +204,7 @@ typedef struct {
     u32 next_pid, next_coalition, directory;
     FileLock *file_locks;
     char boot_id[37];
+    Stored stores[4];
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     Pty *ptys[PTYS];

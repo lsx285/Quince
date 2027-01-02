@@ -135,6 +135,23 @@ static void prepare_file(const char *suffix, void *ctx)
     CloseHandle(f);
 }
 
+static void add_time(const char *suffix, void *sum)
+{
+    i32 err;
+    FILETIME t = {};
+    HANDLE f = open_cache(cache_dir, suffix, GENERIC_READ, &err);
+    GetFileTime(f, nullptr, nullptr, &t);
+    NtClose(f);
+    *(u64 *)sum = *(u64 *)sum * 31 + ((u64)t.dwHighDateTime << 32 | t.dwLowDateTime);
+}
+
+u64 cache_stamp(void)
+{
+    u64 sum = 0;
+    each_cache(add_time, &sum);
+    return sum;
+}
+
 void cache_prepare(const wchar_t *dir)
 {
     vfs_init(dir);

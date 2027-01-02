@@ -17,10 +17,18 @@ static bool running(const Task *t)
     return false;
 }
 
-static void settle(Task *t)
+static bool present(const Task *t)
+{
+    const Task *k = K->tasks;
+    while (k && k != t) k = k->next;
+    return k;
+}
+
+static bool settle(const Task *t)
 {
     wake_all(&t->control);
-    for (u32 n = 0; n < 5000 && t->state == TASK_LIVE && running(t); n++) sleep_on(&t->suspends, mach_time() + 200000);
+    for (u32 n = 0; n < 5000 && present(t) && t->state == TASK_LIVE && running(t); n++) sleep_on(&t->suspends, mach_time() + 200000);
+    return present(t);
 }
 
 static void release(Task *t) { wake_all(&t->stopped); }
@@ -29,11 +37,15 @@ static bool parked(Thread *t)
 {
     if (!t->cpu) return false;
     if (t == self || t->chan) return true;
+    Task *k = t->task;
+    u64 tid = t->tid;
     t->suspended++;
-    settle(t->task);
+    t = settle(k) ? k->threads : nullptr;
+    while (t && t->tid != tid) t = t->next;
+    if (!t) return false;
     t->suspended--;
     bool ok = t->chan;
-    if (!on_hold(t)) release(t->task);
+    if (!on_hold(t)) release(k);
     return ok;
 }
 
@@ -329,6 +341,8 @@ Ret do_ptrace(u32 op, u32 pid, u64 at, u32 data)
         }
     } else if (t->tracer != task) {
         r = fail(EPERM);
+    } else if (op != END && data > 31) {
+        r = fail(EINVAL);
     } else if (op == THUPDATE) {
         Entry *e = entry_of(task, (u32)at);
         if (e && e->port->kind == PORT_THREAD) ((Thread *)e->port->object)->forward = data;

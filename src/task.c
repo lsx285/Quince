@@ -1,4 +1,5 @@
 #include "file.h"
+#include "jit.h"
 #include <psapi.h>
 #include <io.h>
 
@@ -80,7 +81,8 @@ static DWORD WINAPI controller(void *arg)
         }
         remote_run();
         for (Thread *t = task->threads; t; t = t->next)
-            if (t->cpu && !t->chan && (signal_due(t) || on_hold(t))) ((Cpu *)t->cpu)->irq = 1;
+            if (t->cpu && !t->chan && (jit_moved || signal_due(t) || on_hold(t))) ((Cpu *)t->cpu)->irq = 1;
+        jit_moved = false;
         u64 next = pool_timers(task);
         if (task->pool.creating != 1) sleep_on(&task->control, next);
     }
@@ -713,6 +715,7 @@ void server_main(const wchar_t *dir)
     task = K->kernel;
     K->server = task->winpid = GetCurrentProcessId();
     K->idle = nullptr;
+    memset(K->stores, 0, sizeof K->stores);
     K->nidle = K->hosts_starting = 0;
     u32 seen = 0;
     u64 busy = mach_time();
@@ -748,6 +751,7 @@ void server_main(const wchar_t *dir)
     K->server = 0;
     unlock();
     CloseHandle(job);
+    stores_save();
 }
 
 static DWORD WINAPI pump_in(void *arg)

@@ -60,20 +60,13 @@ static u32 make_entry(Call *c, u64 size, u64 off, u32 perm)
 static u32 vm_alloc(u64 *at, u64 size, u64 mask, u32 flags, u32 prot)
 {
     bool any = flags & 1;
-    u64 want = any ? page_up(*at) : page_down(*at), align = mask + 1;
+    u64 want = any ? (page_up(*at) + mask) & ~mask : page_down(*at);
     if (!size) {
         *at = 0;
         return KERN_SUCCESS;
     }
-    u64 got;
-    if (any && align > PAGE) {
-        u64 probe = vm_map(want, size + align, 0, 0, nullptr, 0, 0, 0);
-        if (!probe) return KERN_NO_SPACE;
-        vm_unmap(probe, size + align);
-        got = vm_map((probe + mask) & ~mask, size, prot, VM_FIXED, nullptr, 0, 0, (u8)(flags >> 24));
-    } else {
-        got = vm_map(want, size, prot, map_flags(flags), nullptr, 0, 0, (u8)(flags >> 24));
-    }
+    u32 align = any && mask >= PAGE ? (64 - (u32)_lzcnt_u64(mask)) << VM_ALIGN : 0;
+    u64 got = vm_map(want, size, prot, map_flags(flags) | align, nullptr, 0, 0, (u8)(flags >> 24));
     if (!got) return KERN_NO_SPACE;
     *at = got;
     return KERN_SUCCESS;

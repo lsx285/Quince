@@ -108,3 +108,15 @@ Counted while booting the iOS 27.3 simulator: these were the instructions most o
 | sqrdmulh/sqxtun/uqadd | 40.7 | 1.5 |
 
 The clock is now `rdtsc` scaled by the rate CPUID reports: 56 cycles a read, against 97 for `QueryPerformanceCounter`.
+
+## Sharing translated library code between processes
+
+Measured with Xcode running an app in the simulator.
+
+| | before | after |
+|---|-------:|------:|
+| processes | 335 | 312 |
+| committed memory | 35.4 GB | 14.5–16.4 GB |
+| idle process | 24 MB | 5 MB |
+
+Code translated from the macOS and iOS library caches now lives in one file per cache that every process maps and that survives restarts. Library caches and translation tables are mapped when first touched, because each mapped gigabyte costs 2 MB of page tables in every process.

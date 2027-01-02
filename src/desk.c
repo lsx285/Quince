@@ -11,7 +11,7 @@
 enum { ORDERS = 64, SHOWS = 8 };
 
 typedef struct Desk {
-    u32 count, head, tail, shown, shows;
+    u32 count, head, tail, done, shown, shows;
     DeskShow show[SHOWS];
     u32 surface[DESK_ROOM];
     DeskWindow list[DESK_ROOM];
@@ -34,7 +34,7 @@ static u32 npanes;
 static i32 screen_width, screen_height;
 static bool applying;
 static HCURSOR cursor;
-static u32 cursor_seed;
+static u32 cursor_seed, raised;
 
 static Desk *desk(void)
 {
@@ -88,6 +88,7 @@ i32 desk_read(void *buf, u64 n)
     i32 e = 0;
     lock();
     Desk *d = desk();
+    d->done = d->tail;
     while (d->head == d->tail && !e) e = sleep_on(d, FOREVER);
     DeskOrder o = e ? (DeskOrder){} : d->orders[d->tail++ % ORDERS];
     unlock();
@@ -102,6 +103,7 @@ static void order(OrderKind kind, u32 id, const RECT *r)
     DeskOrder *o = d->head != d->tail ? &d->orders[(d->head - 1) % ORDERS] : nullptr;
     if (!o || o->kind != kind || o->id != id) o = d->head - d->tail < ORDERS ? &d->orders[d->head++ % ORDERS] : nullptr;
     if (o) *o = (DeskOrder){kind, id, r ? r->left : 0, r ? r->top : 0, r ? r->right - r->left : 0, r ? r->bottom - r->top : 0};
+    if (kind == ORDER_FOCUS) raised = d->head;
     wake_all(d);
     unlock();
 }
@@ -167,6 +169,7 @@ static void pointer(Pane *p, UINT id, WPARAM w, LPARAM l)
         }
         return;
     }
+    for (u32 i = 0; i < 250 && held && (i32)(desk()->done - raised) < 0; i++) Sleep(1);
     hid_pointer((double)at.x / screen_width, (double)at.y / screen_height, (w & MK_LBUTTON ? 1 : 0) | (w & MK_RBUTTON ? 2 : 0) | (w & MK_MBUTTON ? 4 : 0));
     order(ORDER_CURSOR, 0, nullptr);
     SetTimer(p->window, 1, 50, nullptr);

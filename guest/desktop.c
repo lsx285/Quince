@@ -162,10 +162,18 @@ static void read_title(AXUIElementRef e, DeskWindow *w)
     CFRelease(title);
 }
 
+static void name(uint32_t id, int tries)
+{
+    Window *w = find(id);
+    if (!w) return;
+    read_title(w->element, &w->w);
+    publish();
+    if (!*w->w.title && tries) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ name(id, tries - 1); });
+}
+
 static void renamed(AXObserverRef observer, AXUIElementRef e, CFStringRef what, void *id)
 {
-    Window *w = find((uint32_t)(uintptr_t)id);
-    if (w) read_title(e, &w->w), publish();
+    name((uint32_t)(uintptr_t)id, 0);
 }
 
 static AXUIElementRef element(uint32_t id, pid_t pid)
@@ -185,12 +193,14 @@ static AXUIElementRef element(uint32_t id, pid_t pid)
     return found;
 }
 
-static void ask(uint32_t id, pid_t pid, int tries)
+static void ask(uint32_t id, pid_t pid)
 {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), asking, ^{
         AXUIElementRef e = element(id, pid);
         if (!e) {
-            if (tries) ask(id, pid, tries - 1);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (find(id)) ask(id, pid);
+            });
             return;
         }
         CFStringRef names[] = {kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute};
@@ -212,7 +222,7 @@ static void ask(uint32_t id, pid_t pid, int tries)
             Window *at = find(id);
             if (!at || at->element) return (void)CFRelease(e);
             at->element = e;
-            read_title(e, &at->w);
+            name(id, 60);
             if (!AXObserverCreate(pid, renamed, &at->observer)) {
                 AXObserverAddNotification(at->observer, e, kAXTitleChangedNotification, (void *)(uintptr_t)id);
                 CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(at->observer), kCFRunLoopDefaultMode);
@@ -263,6 +273,7 @@ static void focus(const Window *w)
     ProcessSerialNumber psn;
     uint8_t event[0xf8] = {[4] = 0xf8, [0x3a] = 0x10};
     if (SLSGetWindowOwner(server, w->w.id, &owner) || SLSGetConnectionPSN(owner, &psn)) return;
+    SLSOrderWindow(server, w->w.id, 1, 0);
     SLPSSetFrontProcessWithOptions(&psn, w->w.id, 0x200);
     memset(event + 0x20, 0xff, 0x10);
     memcpy(event + 0x3c, &w->w.id, 4);
@@ -314,7 +325,7 @@ static void scan(void)
         if (windows[i].stream) continue;
         watch(&windows[i]);
         if (!(windows[i].w.flags & DESK_MAIN)) continue;
-        ask(windows[i].w.id, (pid_t)windows[i].w.pid, 20);
+        ask(windows[i].w.id, (pid_t)windows[i].w.pid);
         if (SLPSGetFrontProcess(&front) || !front.lowLongOfPSN) focus(&windows[i]);
     }
     for (uint32_t i = 0; i < DESK_ROOM; i++) {
@@ -397,7 +408,6 @@ static void obey(const DeskOrder *o)
         SLSOrderWindow(server, w->w.id, 0, 0);
         break;
     case ORDER_SHOW:
-        SLSOrderWindow(server, w->w.id, 1, 0);
         w->w.flags &= ~DESK_HIDDEN;
         focus(w);
         break;
@@ -421,8 +431,8 @@ int main(int n, char **v)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         DeskOrder o;
         while (read(desk, &o, sizeof o) == sizeof o) {
-            DeskOrder one = o;
-            dispatch_async(dispatch_get_main_queue(), ^{ obey(&one); });
+            const DeskOrder *one = &o;
+            dispatch_sync(dispatch_get_main_queue(), ^{ obey(one); });
         }
     });
     CFRunLoopRun();
