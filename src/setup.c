@@ -60,6 +60,50 @@ static void write_text(const wchar_t *root, const wchar_t *file, const char *tex
     CloseHandle(h);
 }
 
+static const struct {
+    const wchar_t *name;
+    const char *text;
+} helpers[] = {
+    {L"desk.h", (const char[]){
+#embed "desk.h" suffix(, 0)
+    }},
+    {L"desktop.c", (const char[]){
+#embed "../guest/desktop.c" suffix(, 0)
+    }},
+    {L"desktop.plist", (const char[]){
+#embed "../guest/desktop.plist" suffix(, 0)
+    }},
+    {L"finder.c", (const char[]){
+#embed "../guest/finder.c" suffix(, 0)
+    }},
+    {L"finder.plist", (const char[]){
+#embed "../guest/finder.plist" suffix(, 0)
+    }},
+    {L"audio.c", (const char[]){
+#embed "../guest/audio.c" suffix(, 0)
+    }},
+    {L"audio.plist", (const char[]){
+#embed "../guest/audio.plist" suffix(, 0)
+    }},
+    {L"setup.sh", (const char[]){
+#embed "../guest/setup.sh" suffix(, 0)
+    }},
+    {L"user.sh", (const char[]){
+#embed "../guest/user.sh" suffix(, 0)
+    }},
+};
+
+static void add_helpers(const wchar_t *root)
+{
+    wchar_t path[MAX_PATH];
+    swprintf(path, countof(path), L"%ls\\Library\\Quince", root);
+    CreateDirectoryW(path, nullptr);
+    for (u32 i = 0; i < countof(helpers); i++) {
+        swprintf(path, countof(path), L"Library\\Quince\\%ls", helpers[i].name);
+        write_text(root, path, helpers[i].text);
+    }
+}
+
 static void add_user(const wchar_t *root)
 {
     static const char record[] =
@@ -91,7 +135,7 @@ static void switch_off(const wchar_t *path)
 {
     wchar_t off[1024];
     swprintf(off, countof(off), L"%ls.off", path);
-    if (!MoveFileExW(path, off, MOVEFILE_REPLACE_EXISTING) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) die("cannot rename %ls (%lu)", path, GetLastError());
+    if (!MoveFileExW(path, off, 0) && GetLastError() != ERROR_ALREADY_EXISTS && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) die("cannot rename %ls (%lu)", path, GetLastError());
 }
 
 static void move_services(const wchar_t *from, const wchar_t *to, const wchar_t *const *names, u32 n, bool named)
@@ -113,6 +157,26 @@ static void move_services(const wchar_t *from, const wchar_t *to, const wchar_t 
     FindClose(h);
 }
 
+static void allow_background(const wchar_t *root, const wchar_t *file)
+{
+    static const char key[] = "<key>LimitLoadToSessionType</key><array><string>Aqua</string><string>Background</string></array>";
+    wchar_t path[MAX_PATH];
+    swprintf(path, countof(path), L"%ls\\%ls", root, file);
+    View v = map_file(path);
+    char *text = calloc(v.size + sizeof key, 1);
+    memcpy(text, v.data, v.size);
+    UnmapViewOfFile(v.data);
+    if (!strstr(text, "LimitLoadToSessionType")) {
+        char *at = strstr(text, "<dict>");
+        if (!at) die("cannot read %ls", path);
+        at += 6;
+        memmove(at + sizeof key - 1, at, strlen(at));
+        memcpy(at, key, sizeof key - 1);
+        write_text(root, file, text);
+    }
+    free(text);
+}
+
 static void keep_services(const wchar_t *root, const wchar_t *dir, const wchar_t *const *keep, u32 n)
 {
     wchar_t on[1024], off[1024];
@@ -130,7 +194,8 @@ static void keep_programs(const wchar_t *root)
         L"usr\\libexec\\applekeystored", L"usr\\libexec\\init_data_protection", L"usr\\libexec\\systemstats_boot", L"usr\\libexec\\rootless-init",
         L"usr\\libexec\\prng_seedctl", L"usr\\libexec\\endpointsecurityd", L"usr\\libexec\\mobile_obliterator",
         L"usr\\libexec\\init_exclavekit", L"usr\\sbin\\BootCacheControl", L"private\\etc\\rc.netboot", L"System\\Library\\CoreServices\\rc.trampoline",
-        L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig", L"System\\Library\\Audio\\Plug-Ins\\HAL"};
+        L"System\\Library\\PrivateFrameworks\\MobileAccessoryUpdater.framework\\Support\\auearlyboot", L"System\\Library\\xpc\\launchd.plist", L"System\\Library\\xpc\\launchd.plist.sig", L"System\\Library\\Audio\\Plug-Ins\\HAL",
+        L"Library\\Audio\\Plug-Ins\\HAL\\ParrotAudioPlugin.driver", L"System\\Library\\CoreServices\\Finder.app", L"Applications\\Safari.app"};
     static const wchar_t *const daemons[] = {
         L"com.apple.notifyd", L"com.apple.cfprefsd.xpc.daemon", L"com.apple.opendirectoryd", L"com.apple.distnoted.xpc.daemon", L"com.apple.lsd",
         L"com.apple.coreservicesd", L"com.apple.bsd.dirhelper", L"com.apple.trustd", L"com.apple.securityd", L"com.apple.taskgated",
@@ -138,7 +203,7 @@ static void keep_programs(const wchar_t *root)
         L"com.apple.tccd.system", L"com.apple.xpc.roleaccountd", L"com.apple.WindowServer", L"com.apple.mDNSResponder", L"com.apple.mDNSResponderHelper", L"com.apple.powerd", L"com.apple.audio.coreaudiod", L"com.apple.audio.AudioComponentRegistrar.daemon"};
     static const wchar_t *const agents[] = {
         L"com.apple.cfprefsd.xpc.agent", L"com.apple.containermanagerd", L"com.apple.coreservices.sharedfilelistd", L"com.apple.coreservices.uiagent", L"com.apple.csuseragent",
-        L"com.apple.distnoted.xpc.agent", L"com.apple.fontd.useragent", L"com.apple.iconservices.iconservicesagent", L"com.apple.lsd", L"com.apple.nsurlsessiond", L"com.apple.pboard",
+        L"com.apple.distnoted.xpc.agent", L"com.apple.fontd.useragent", L"com.apple.iconservices.iconservicesagent", L"com.apple.lsd", L"com.apple.nsurlsessiond", L"com.apple.pboard", L"com.apple.imklaunchagent", L"com.apple.MenuBarAgent",
         L"com.apple.pbs", L"com.apple.scopedbookmarkagent.xpc", L"com.apple.secd", L"com.apple.secinitd", L"com.apple.tccd", L"com.apple.trustd.agent", L"com.apple.audio.AudioComponentRegistrar"};
     wchar_t path[1024];
     for (u32 i = 0; i < countof(boot); i++) {
@@ -156,15 +221,15 @@ static void keep_programs(const wchar_t *root)
     keep_services(root, L"Library\\LaunchDaemons", nullptr, 0);
     keep_services(root, L"Library\\Apple\\System\\Library\\LaunchDaemons", nullptr, 0);
     keep_services(root, L"System\\Library\\LaunchAgents", agents, countof(agents));
+    allow_background(root, L"System\\Library\\LaunchAgents\\com.apple.tccd.plist");
     keep_services(root, L"System\\Library\\LaunchAngels", nullptr, 0);
     keep_services(root, L"Library\\Apple\\System\\Library\\LaunchAgents", nullptr, 0);
 }
 
-void prepare(const wchar_t *dir)
+static void prepare(const wchar_t *root)
 {
     static const wchar_t *const extra[] = {L"Users\\quince", L"Users\\quince\\Library", L"Users\\quince\\Library\\Caches", L"Users\\quince\\Library\\Preferences", L"Users\\quince\\Library\\Developer", L"private\\var\\select", L"private\\var\\folders", L"private\\var\\run", L"private\\var\\db"};
-    wchar_t root[MAX_PATH], from[MAX_PATH], path[MAX_PATH];
-    GetFullPathNameW(dir, MAX_PATH, root, nullptr);
+    wchar_t from[MAX_PATH], path[MAX_PATH];
     swprintf(from, countof(from), L"\\\\?\\%ls\\System\\Library\\Templates\\Data", root);
     swprintf(path, countof(path), L"\\\\?\\%ls", root);
     copy_tree(from, path);
@@ -187,5 +252,43 @@ void prepare(const wchar_t *dir)
     add_user(root);
     keep_programs(root);
     add_network(root);
-    cache_prepare(dir);
+    add_helpers(root);
+    cache_prepare(root);
+}
+
+HANDLE quince(const wchar_t *verb, const wchar_t *dir, const wchar_t *rest)
+{
+    wchar_t exe[MAX_PATH], line[1024];
+    STARTUPINFOW s = {.cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE), .hStdError = GetStdHandle(STD_ERROR_HANDLE)};
+    PROCESS_INFORMATION p;
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    swprintf(line, countof(line), L"\"%ls\" %ls \"%ls\" %ls", exe, verb, dir, rest);
+    if (!CreateProcessW(exe, line, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &s, &p)) die("cannot start quince %ls (%lu)", verb, GetLastError());
+    CloseHandle(p.hThread);
+    return p.hProcess;
+}
+
+static void finish(const wchar_t *verb, const wchar_t *dir, const wchar_t *rest)
+{
+    HANDLE p = quince(verb, dir, rest);
+    DWORD status;
+    WaitForSingleObject(p, INFINITE);
+    GetExitCodeProcess(p, &status);
+    CloseHandle(p);
+    if (status) die("set-up stopped: quince %ls %ls failed (%lu)", verb, rest, status);
+}
+
+void setup(const wchar_t *dir)
+{
+    wchar_t root[MAX_PATH], xcode[MAX_PATH];
+    GetFullPathNameW(dir, MAX_PATH, root, nullptr);
+    swprintf(xcode, countof(xcode), L"%ls\\Applications\\Xcode.app\\Contents", root);
+    if (GetFileAttributesW(xcode) == INVALID_FILE_ATTRIBUTES) die("unpack Xcode into %ls\\Applications first", root);
+    finish(L"stop", root, L"");
+    prepare(root);
+    finish(L"sudo", root, L"/bin/sh /Library/Quince/setup.sh");
+    finish(L"stop", root, L"");
+    keep_programs(root);
+    finish(L"run", root, L"/bin/sh /Library/Quince/user.sh");
+    finish(L"stop", root, L"");
 }

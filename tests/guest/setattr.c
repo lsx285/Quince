@@ -20,7 +20,10 @@ int main(void)
     fd = open(path, O_RDONLY);
     CK("by descriptor", !fsetattrlist(fd, &l, &v, sizeof v, 0) && !fstat(fd, &s) && s.st_mode == (S_IFREG | 0600));
     CK("short buffer", setattrlist(path, &l, &v, 8, 0) == -1);
+    CK("write", write(open(path, O_WRONLY), "12345", 5) == 5);
+    CK("data and hole", lseek(fd, 2, SEEK_DATA) == 2 && lseek(fd, 2, SEEK_HOLE) == 5 && lseek(fd, 5, SEEK_DATA) == -1 && lseek(fd, 5, SEEK_HOLE) == -1);
     unlink(path);
+    CK("remove folder", !mkdir(path, 0700) && !unlinkat(AT_FDCWD, path, 0x100));
     printf("%d bad\n", bad);
     return bad;
 }

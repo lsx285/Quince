@@ -20,7 +20,7 @@ static int cmd_unaea(wchar_t **a)
 
 static int cmd_unapfs(wchar_t **a)
 {
-    apfs_extract(a[0], a[1]);
+    apfs_extract(map_file(a[0]), a[1]);
     return 0;
 }
 
@@ -33,9 +33,15 @@ static int cmd_undmg(wchar_t **a)
     return 0;
 }
 
-static int cmd_prepare(wchar_t **a)
+static int cmd_install(wchar_t **a)
 {
-    prepare(a[0]);
+    install(a[0], a[1], a[2]);
+    return 0;
+}
+
+static int cmd_setup(wchar_t **a)
+{
+    setup(a[0]);
     return 0;
 }
 
@@ -81,12 +87,13 @@ static const struct {
     int (*run)(wchar_t **);
     const char *help;
 } commands[] = {
+    {L"install", 3, cmd_install, "install <macos.ipsw> <xcode.xip> <root>"},
     {L"unxip", 2, cmd_unxip, "unxip <archive.xip> <dir>"},
     {L"unaea", 2, cmd_unaea, "unaea <image.aea> <image> [key]"},
     {L"unaea", 3, cmd_unaea},
     {L"unapfs", 2, cmd_unapfs, "unapfs <image> <dir>"},
     {L"undmg", 2, cmd_undmg, "undmg <image.dmg> <image>"},
-    {L"prepare", 1, cmd_prepare, "prepare <root>"},
+    {L"setup", 1, cmd_setup, "setup <root>"},
     {L"ps", 1, cmd_ps, "ps <root>"},
     {L"show", 1, cmd_show, "show <root>"},
     {L"desktop", 1, cmd_desktop, "desktop <root>"},

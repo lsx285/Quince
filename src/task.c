@@ -360,6 +360,7 @@ static void port_actions(Task *t, const u8 *p)
             if (k < countof(t->registered)) t->registered[k] = port;
             else if (port) drop_right(port, carried);
         } else if (port) {
+            if (a[0] == 2 && port->kind == PORT_SESSION) session_join(&t->cred, port);
             drop_right(port, carried);
         }
     }
@@ -711,6 +712,10 @@ void server_main(const wchar_t *dir)
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
     lock();
+    if (K->server) {
+        unlock();
+        return;
+    }
     kernel_thread();
     task = K->kernel;
     K->server = task->winpid = GetCurrentProcessId();
@@ -824,7 +829,8 @@ static HANDLE std_file(i32 fd)
 
 static void need_server(const wchar_t *dir)
 {
-    HANDLE p = K->server ? OpenProcess(SYNCHRONIZE, FALSE, K->server) : nullptr;
+    u32 last = K->server;
+    HANDLE p = last ? OpenProcess(SYNCHRONIZE, FALSE, last) : nullptr;
     if (p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT) {
         CloseHandle(p);
         return;
@@ -835,17 +841,23 @@ static void need_server(const wchar_t *dir)
     STARTUPINFOW si = {sizeof si};
     PROCESS_INFORMATION pi;
     lock();
-    K->server = 0;
+    if (K->server == last) K->server = 0;
     unlock();
     if (!CreateProcessW(exe, line, nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) die("cannot start the server (%lu)", GetLastError());
     lock();
     while (!K->server) {
-        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) unlock(), die("the server did not start");
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 && !K->server) unlock(), die("the server did not start");
         sleep_on(&K->stopping, mach_time() + 100000000);
     }
     unlock();
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+}
+
+static void CALLBACK server_gone(void *arg, BOOLEAN late)
+{
+    (void)arg, (void)late;
+    TerminateProcess(GetCurrentProcess(), 1);
 }
 
 static BOOL WINAPI on_break(DWORD type)
@@ -888,8 +900,9 @@ int client_main(const wchar_t *dir, bool root, char **argv)
     self->sigmask = ~0u;
     wake_all(&K->server);
     unlock();
-    HANDLE err = GetStdHandle(STD_ERROR_HANDLE), s = OpenProcess(PROCESS_DUP_HANDLE, FALSE, K->server);
-    DuplicateHandle(GetCurrentProcess(), err, s, &task->log, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    HANDLE s = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, K->server), gone;
+    RegisterWaitForSingleObject(&gone, s, server_gone, nullptr, INFINITE, WT_EXECUTEONLYONCE);
+    DuplicateHandle(task->traced ? GetCurrentProcess() : s, task->traced ? GetStdHandle(STD_ERROR_HANDLE) : K->kernel->log, s, &task->log, 0, FALSE, DUPLICATE_SAME_ACCESS);
     HANDLE pumps[2];
     u32 npumps = 0;
     for (i32 i = 0; i < 3; i++) {

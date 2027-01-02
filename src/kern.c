@@ -271,6 +271,7 @@ void kernel_open(void)
     swprintf(prefix, countof(prefix), L"Local\\Quince-%08x", h);
     lock();
     if (K->magic != MAGIC) {
+        *K = (Kernel){.lock = K->lock};
         K->used = (sizeof(Kernel) + 4095) & ~4095ull;
         K->committed = CHUNK;
         K->next_pid = 0;

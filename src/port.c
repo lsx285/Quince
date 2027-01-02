@@ -59,9 +59,8 @@ static Entry *new_entry(Task *t, Port *p)
             memcpy(n, t->names, t->cap * sizeof *n);
             for (u32 k = 1; k < t->cap; k++) {
                 if (!n[k].dead_name) continue;
-                Entry **r = &n[k].port->requests;
-                while (*r != &t->names[k]) r = &(*r)->request_next;
-                *r = &n[k];
+                for (Entry **r = &n[k].port->requests; *r; r = &(*r)->request_next)
+                    if (*r >= t->names && *r < t->names + t->cap) *r = n + (*r - t->names);
             }
             kfree(t->names, t->cap * sizeof *n);
             t->names = n;

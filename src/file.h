@@ -2,10 +2,10 @@
 #include "kern.h"
 #include "errno.h"
 
-enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM, F_CONSOLE, F_AUDIO, F_DESK };
+enum { F_FILE, F_DIR, F_TTY, F_PIPE, F_NULL, F_ZERO, F_RANDOM, F_KQUEUE, F_SOCKET, F_LINK, F_SHM, F_CONSOLE, F_AUDIO, F_DESK, F_SEM };
 enum {
     O_ACCMODE = 3, O_NONBLOCK = 4, O_APPEND = 8, O_NOFOLLOW = 0x100, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800, O_EVTONLY = 0x8000,
-    O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_SHLOCK = 0x10, O_EXLOCK = 0x20, O_NOFOLLOW_ANY = 0x20000000, AT_NOFOLLOW = 0x820,
+    O_DIRECTORY = 0x100000, O_SYMLINK = 0x200000, O_CLOEXEC = 0x1000000, O_SHLOCK = 0x10, O_EXLOCK = 0x20, O_NOFOLLOW_ANY = 0x20000000, AT_NOFOLLOW = 0x820, SEEK_HOLE = 3, SEEK_DATA = 4, AT_REMOVEDIR = 0x80, AT_REMOVEDIR_DATALESS = 0x100,
     AT_FDCWD = -2, FDS = 10240,
 };
 
@@ -46,6 +46,7 @@ Ret change_dir(const char *path);
 i32 path_at(i32 dir, const char *path, bool follow, char *real);
 #define SHM "/private/var/run/quince.shm"
 
+void sem_drop(Sem *s);
 Ret file_call(u32 n, const u64 *a, bool *known);
 i32 stat_handle(HANDLE h, Stat *s);
 i32 stat_path(i32 dir, const char *path, bool follow, Stat *s);

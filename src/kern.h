@@ -12,7 +12,7 @@ enum {
     DESC_PORT = 0, DESC_OOL, DESC_OOL_PORTS, DESC_OOL_VOLATILE, DESC_GUARDED,
     NOTE_PORT_DELETED = 65, NOTE_SEND_POSSIBLE, NOTE_DESTROYED = 69, NOTE_NO_SENDERS, NOTE_SEND_ONCE, NOTE_DEAD_NAME,
 };
-enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_WORK, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT, PORT_SURFACES, PORT_SURFACE };
+enum { PORT_MSG, PORT_SET, PORT_TASK, PORT_THREAD, PORT_HOST, PORT_SEMAPHORE, PORT_CLOCK, PORT_VOUCHER, PORT_MEMORY, PORT_TIMER, PORT_FILE, PORT_IDENTITY, PORT_WORK, PORT_SESSION, PORT_IOMAIN, PORT_IOENTRY, PORT_IOITER, PORT_IOCONNECT, PORT_SURFACES, PORT_SURFACE };
 enum {
     KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_NO_SPACE = 3, KERN_INVALID_ARGUMENT, KERN_FAILURE, KERN_RESOURCE_SHORTAGE,
     KERN_NAME_EXISTS = 13, KERN_ABORTED, KERN_INVALID_NAME, KERN_INVALID_TASK, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_INVALID_CAPABILITY = 20,
@@ -173,6 +173,19 @@ struct Msg {
     u8 body[];
 };
 
+typedef struct Sem {
+    struct Sem *next;
+    u32 refs, value;
+    bool linked;
+    char name[32];
+} Sem;
+
+typedef struct Session {
+    struct Session *next;
+    Port *port;
+    u32 auid, asid, aflags;
+} Session;
+
 typedef struct Host {
     struct Host *next;
     u32 winpid;
@@ -195,7 +208,7 @@ typedef struct {
     u64 intervals;
     struct Ring *audio;
     bool stopping;
-    Port *host, *host_priv, *clock[2], *session, *host_special[40], *io_main, *io_node[16];
+    Port *host, *host_priv, *clock[2], *host_special[40], *io_main, *io_node[16];
     struct Memory *hid_memory;
     struct {
         struct Memory *queue;
@@ -205,6 +218,8 @@ typedef struct {
     FileLock *file_locks;
     char boot_id[37];
     Stored stores[4];
+    Session *sessions;
+    Sem *sems;
     u64 next_activity, next_tid, slots[THREADS / 64];
     Sock *names;
     Pty *ptys[PTYS];
@@ -277,6 +292,8 @@ Thread *thread_new(Task *t);
 void thread_end(void);
 
 Port *port_new(u32 kind, u64 object);
+Port *session_port(const Cred *c);
+void session_join(Cred *c, const Port *p);
 Port *timer_new(Task *t);
 u64 timer_arm(Port *p, u64 at);
 u64 port_timers(Task *t);
@@ -317,7 +334,9 @@ void run(Cpu *c);
 void dump(const Cpu *c);
 void watch_crashes(void);
 const char *call_name(u32 n);
-void prepare(const wchar_t *dir);
+void install(const wchar_t *ipsw, const wchar_t *xip, const wchar_t *root);
+void setup(const wchar_t *dir);
+HANDLE quince(const wchar_t *verb, const wchar_t *dir, const wchar_t *rest);
 void stop_main(const wchar_t *dir);
 void list_main(const wchar_t *dir);
 void guest_main(const wchar_t *dir);

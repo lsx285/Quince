@@ -451,12 +451,80 @@ static Ret address_wake(u32 op, u64 at, u32 port)
     return any ? ok(0) : op & 0x1000000 ? ok((u64)-ENOENT) : fail(ENOENT);
 }
 
+void sem_drop(Sem *s)
+{
+    if (--s->refs || s->linked) return;
+    kfree(s, sizeof *s);
+}
+
+static Ret sem_open(const char *name, u32 flags, u32 value)
+{
+    if (strlen(name) >= sizeof K->sems->name) return fail(ENAMETOOLONG);
+    lock();
+    Sem *s = K->sems;
+    while (s && strcmp(s->name, name)) s = s->next;
+    i32 err = !s && !(flags & O_CREAT) ? ENOENT : s && flags & O_CREAT && flags & O_EXCL ? EEXIST : !s && value > INT32_MAX ? EINVAL : 0;
+    if (!s && !err) {
+        s = kalloc(sizeof *s);
+        *s = (Sem){.next = K->sems, .value = value, .linked = true};
+        strcpy(s->name, name);
+        K->sems = s;
+    }
+    if (!err) s->refs++;
+    unlock();
+    if (err) return fail(err);
+    File *f = file_new(nullptr, F_SEM, 2, "", nullptr);
+    f->cookie = (u64)s;
+    i32 fd = fd_add(f, true, 0);
+    return fd < 0 ? fail(EMFILE) : ok((u32)fd);
+}
+
+static Ret sem_unlink(const char *name)
+{
+    i32 err = ENOENT;
+    lock();
+    for (Sem **p = &K->sems, *s; (s = *p); p = &s->next) {
+        if (strcmp(s->name, name)) continue;
+        *p = s->next;
+        s->linked = false;
+        if (!s->refs) kfree(s, sizeof *s);
+        err = 0;
+        break;
+    }
+    unlock();
+    return err ? fail(err) : ok(0);
+}
+
+static Ret sem_use(u32 n, i32 fd)
+{
+    File *f = file_get(fd);
+    if (!f || f->kind != F_SEM) return fail(EBADF);
+    Sem *s = (Sem *)f->cookie;
+    i32 err = 0;
+    lock();
+    if (n == 273) s->value++, wake_one(s);
+    else if (n == 272 && !s->value) err = EAGAIN;
+    else {
+        while (!s->value && !err) err = sleep_on(s, FOREVER);
+        if (!err) s->value--;
+    }
+    unlock();
+    return err ? fail(err) : ok(0);
+}
+
 Ret sync_call(u32 n, const u64 *a, bool *known)
 {
     Ret r;
     if (n == 515) return address_wait((u32)a[0], a[1], a[2], (u32)a[3] ? mach_time() + (u32)a[3] * 1000ull : FOREVER);
     if (n == 544) return address_wait((u32)a[0], a[1], a[2], !a[3] ? FOREVER : a[0] & 0x2000000 ? ticks_ns(a[3]) : mach_time() + a[3]);
     if (n == 516) return address_wake((u32)a[0], a[1], (u32)a[2]);
+    if (n == 269) {
+        i32 err = fd_close((i32)a[0]);
+        return err ? fail(err) : ok(0);
+    }
+    if (n == 268) return sem_open((const char *)a[0], (u32)a[1], (u32)a[3]);
+    if (n == 270) return sem_unlink((const char *)a[0]);
+    if ((n >= 271 && n <= 273) || n == 420) return sem_use(n, (i32)a[0]);
     if (n < 301 || n > 312 || n == 309 || n == 310 || n == 311) {
         *known = false;
         return fail(ENOSYS);

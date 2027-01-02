@@ -81,7 +81,8 @@ void file_drop(File *f)
     if (--f->refs) return;
     notes_forget(f, -1);
     if (f->away && f->h) DuplicateHandle(server(), f->h, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
-    if (f->kind == F_KQUEUE) kq_close(f->obj);
+    if (f->kind == F_SEM) sem_drop((Sem *)f->cookie);
+    else if (f->kind == F_KQUEUE) kq_close(f->obj);
     else if (f->obj) sock_close(f->obj);
     if (f->dir) kfree(f->dir, DIR_BUF);
     if (f->open && !--f->open->refs) {
@@ -102,6 +103,7 @@ static File *file_move(File *f, bool away)
     n->dir_pos = n->dir_len = 0;
     n->away = away;
     if (n->open) n->open->refs++;
+    if (f->kind == F_SEM) ((Sem *)f->cookie)->refs++;
     if (f->obj) {
         if (f->kind == F_KQUEUE) ((Kq *)f->obj)->refs++;
         else ((Sock *)f->obj)->users++;
@@ -444,7 +446,11 @@ Ret file_seek(File *f, i64 off, u32 whence)
     Stat s;
     if (whence == 1) NtQueryInformationFile(f->h, &io, &base, 8, INFO_POSITION);
     if (whence >= 2 && !stat_handle(f->h, &s)) base = (i64)s.size;
-    if (whence == 3) base = 0;
+    if (whence == SEEK_HOLE || whence == SEEK_DATA) {
+        if (off < 0 || off >= base) return fail(ENXIO);
+        if (whence == SEEK_DATA) base = 0;
+        else off = 0;
+    }
     off += base;
     if (off < 0) return fail(EINVAL);
     NtSetInformationFile(f->h, &io, &off, 8, INFO_POSITION);
@@ -1175,7 +1181,7 @@ Ret file_call(u32 n, const u64 *a, bool *known)
     case 471: return hard_link(fd, p1, (i32)a[2], (const char *)a[3], a[4] & 0x40);
     case 10: return remove_path(AT_FDCWD, p0, false);
     case 137: return remove_path(AT_FDCWD, p0, true);
-    case 472: return remove_path(fd, p1, a[2] & 0x80);
+    case 472: return remove_path(fd, p1, a[2] & (AT_REMOVEDIR | AT_REMOVEDIR_DATALESS));
     case 12: return change_dir(p0);
     case 13: if (!(f = file_get(fd))) return fail(EBADF); strcpy(task->cwd, f->path); return ok(0);
     case 348: return change_thread_dir(p0);

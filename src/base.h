@@ -44,6 +44,7 @@ typedef struct {
     u64 size;
 } View;
 
+View map_handle(HANDLE f);
 View map_file(const wchar_t *path);
 
 size_t inflate_zlib(const u8 *src, size_t n, u8 *dst, size_t cap);
@@ -63,6 +64,6 @@ HANDLE host_create(HostRoot *r, const char *path, size_t len, u32 mode, u64 size
 bool host_write(HANDLE h, const void *data, u64 size, u64 offset);
 
 void unxip(const wchar_t *archive, const wchar_t *out);
-void apfs_extract(const wchar_t *image, const wchar_t *out);
+void apfs_extract(View image, const wchar_t *out);
 void aea_decrypt(const u8 *p, u64 size, const wchar_t *key, HANDLE out);
 void udif_expand(View v, HANDLE out);

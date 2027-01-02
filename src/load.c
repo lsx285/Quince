@@ -107,8 +107,34 @@ static void each_cache(void (*fn)(const char *suffix, void *ctx), void *ctx)
     CloseHandle(f);
 }
 
+static const struct {
+    u64 at;
+    u32 from, to;
+} patches[] = {
+    {0x1828E573C, 0xD503237F, 0xD65F03C0}, {0x1829424F4, 0xD503237F, 0xD65F03C0}, {0x18DF5D210, 0x371001A8, 0xD503201F},
+    {0x18DF6B8B0, 0x35001900, 0xD503201F}, {0x18DF6BAC8, 0x3707F6E0, 0xD503201F}, {0x18DF719C4, 0x37600848, 0xD503201F},
+    {0x18DF719F8, 0x35000740, 0xD503201F}, {0x1910750C4, 0xD503237F, 0x52800020}, {0x1910750C8, 0xD10203FF, 0xD65F03C0},
+};
+
+typedef struct {
+    u32 pages, patched;
+} Prepared;
+
+static u32 patch(u8 *h, const u8 *m)
+{
+    u32 n = 0;
+    for (u32 i = 0; i < countof(patches); i++) {
+        if (patches[i].at - rd64(m) >= rd64(m + 8)) continue;
+        u32 *at = (u32 *)(h + rd64(m + 16) + patches[i].at - rd64(m));
+        if (*at == patches[i].from) *at = patches[i].to;
+        n += *at == patches[i].to;
+    }
+    return n;
+}
+
 static void prepare_file(const char *suffix, void *ctx)
 {
+    Prepared *p = ctx;
     i32 err;
     HANDLE f = open_cache(cache_dir, suffix, GENERIC_READ | GENERIC_WRITE, &err);
     if (!f) die("cannot open shared cache%s (%d)", suffix, err);
@@ -118,6 +144,7 @@ static void prepare_file(const char *suffix, void *ctx)
     u32 off = rd32(h + 0x138), n = rd32(h + 0x13C);
     for (u32 i = 0; i < n; i++) {
         const u8 *m = h + off + i * 56;
+        p->patched += patch(h, m);
         if (!rd64(m + 32)) continue;
         u8 *si = h + rd64(m + 24), *data = h + rd64(m + 16);
         if (rd32(si) != 5) die("shared cache%s uses slide format %u", suffix, rd32(si));
@@ -127,7 +154,7 @@ static void prepare_file(const char *suffix, void *ctx)
             if (starts[k] == 0xFFFF) continue;
             rebase_page(data + (u64)k * page, starts[k], rd64(si + 16));
             starts[k] = 0xFFFF;
-            ++*(u32 *)ctx;
+            p->pages++;
         }
     }
     UnmapViewOfFile(h);
@@ -155,9 +182,10 @@ u64 cache_stamp(void)
 void cache_prepare(const wchar_t *dir)
 {
     vfs_init(dir);
-    u32 pages = 0;
-    each_cache(prepare_file, &pages);
-    printf("%u pages rebased\n", pages);
+    Prepared p = {};
+    each_cache(prepare_file, &p);
+    if (p.patched != countof(patches)) die("this macOS version is not supported, 27.3.1 is needed");
+    printf("%u pages rebased\n", p.pages);
 }
 
 static void map_cache_file(const char *suffix, void *ctx)

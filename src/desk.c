@@ -8,7 +8,7 @@
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "shell32")
 
-enum { ORDERS = 64, SHOWS = 8 };
+enum { ORDERS = 64, SHOWS = 8, MENU_LEVEL = 101, ESCAPE = 1 << 16 };
 
 typedef struct Desk {
     u32 count, head, tail, done, shown, shows;
@@ -175,6 +175,24 @@ static void pointer(Pane *p, UINT id, WPARAM w, LPARAM l)
     SetTimer(p->window, 1, 50, nullptr);
 }
 
+static Pane *bar(void)
+{
+    for (u32 i = 0; i < npanes; i++)
+        if (panes[i].w.flags & DESK_BAR) return &panes[i];
+    return nullptr;
+}
+
+static void show_bar(bool on)
+{
+    Pane *b = bar();
+    if (b) SetWindowPos(b->window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (on ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    for (u32 i = 0; i < npanes && !on; i++)
+        if (panes[i].w.level == MENU_LEVEL) {
+            key(ESCAPE), key(ESCAPE | 1ll << 31);
+            return;
+        }
+}
+
 static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
 {
     Pane *p = pane_of(window);
@@ -199,6 +217,7 @@ static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
     case WM_CHAR: case WM_SYSCHAR: return 0;
     case WM_MOUSEACTIVATE: return main ? MA_ACTIVATE : MA_NOACTIVATE;
     case WM_ACTIVATE:
+        show_bar(LOWORD(w) != WA_INACTIVE || pane_of((HWND)l));
         if (LOWORD(w) != WA_INACTIVE && !HIWORD(w) && main) order(ORDER_FOCUS, p->w.id, nullptr);
         return 0;
     case WM_NCPAINT: return 0;
@@ -207,6 +226,7 @@ static LRESULT CALLBACK on_message(HWND window, UINT id, WPARAM w, LPARAM l)
         MINMAXINFO *m = (MINMAXINFO *)l;
         RECT r;
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &r, 0);
+        if (bar()) r.top = max(r.top, bar()->w.height);
         m->ptMaxPosition = (POINT){r.left, r.top};
         m->ptMaxSize = (POINT){r.right - r.left, r.bottom - r.top};
         return 0;
@@ -391,7 +411,8 @@ static void refresh(void)
             unlock();
             if (view) paint(p, &s), UnmapViewOfFile(view), p->surface = surface[i];
         }
-        if (fresh) ShowWindow(p->window, p->w.flags & DESK_MAIN ? SW_SHOW : SW_SHOWNA);
+        if (fresh && p->w.flags & DESK_BAR) show_bar(pane_of(GetForegroundWindow()));
+        else if (fresh) ShowWindow(p->window, p->w.flags & DESK_MAIN ? SW_SHOW : SW_SHOWNA);
     }
     for (u32 i = npanes; i--;)
         if (!panes[i].known) close_pane(&panes[i]), panes[i] = panes[--npanes];
@@ -399,14 +420,9 @@ static void refresh(void)
 
 static HANDLE start_bridge(const wchar_t *dir)
 {
-    wchar_t exe[MAX_PATH], line[2 * MAX_PATH];
-    STARTUPINFOW s = {.cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE), .hStdError = GetStdHandle(STD_ERROR_HANDLE)};
-    PROCESS_INFORMATION p;
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    swprintf(line, countof(line), L"\"%ls\" sudo \"%ls\" /private/tmp/t/desktop %d %d quince 501", exe, dir, screen_width, screen_height);
-    if (!CreateProcessW(exe, line, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &s, &p)) die("cannot start the desktop (%lu)", GetLastError());
-    CloseHandle(p.hThread);
-    return p.hProcess;
+    wchar_t line[128];
+    swprintf(line, countof(line), L"/Library/Quince/desktop %d %d quince 501", screen_width, screen_height);
+    return quince(L"sudo", dir, line);
 }
 
 static void send_theme(HKEY key, HANDLE changed)

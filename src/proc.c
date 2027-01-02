@@ -313,6 +313,24 @@ static Ret audit_control(u32 cmd, u32 *v, u32 size)
     return t ? ok(0) : fail(EINVAL);
 }
 
+Port *session_port(const Cred *c)
+{
+    Session *s = K->sessions;
+    while (s && s->asid != c->asid) s = s->next;
+    if (!s) {
+        s = kalloc(sizeof *s);
+        *s = (Session){K->sessions, port_new(PORT_SESSION, (u64)s), c->auid, c->asid, c->aflags};
+        K->sessions = s;
+    }
+    return s->port;
+}
+
+void session_join(Cred *c, const Port *p)
+{
+    const Session *s = (const Session *)p->object;
+    c->auid = s->auid, c->asid = s->asid, c->aflags = s->aflags;
+}
+
 static Ret audit_call(u32 n, const u64 *a)
 {
     Cred *c = &task->cred;
@@ -571,14 +589,23 @@ Ret bsd_call(Cpu *c, u32 n, const u64 *a)
     case 351: case 353: case 354: case 355: case 356: case 357: case 358: return audit_call(n, a);
     case 428: case 432: {
         lock();
-        if (!K->session) K->session = port_new(PORT_FILE, 0);
-        u32 name = give_right(task, K->session, RIGHT_SEND);
+        const Task *t = n == 428 ? task : K->tasks;
+        while (t && n == 432 && t->cred.asid != (u32)a[0]) t = t->next;
+        u32 name = t ? give_right(task, session_port(&t->cred), RIGHT_SEND) : 0;
         unlock();
+        if (!t) return fail(EINVAL);
         if (n == 428) return ok(name);
         *(u32 *)a[1] = name;
         return ok(0);
     }
-    case 429: return ok(task->cred.asid);
+    case 429: {
+        lock();
+        Entry *e = entry_of(task, (u32)a[0]);
+        bool found = e && e->port->kind == PORT_SESSION;
+        if (found) session_join(&task->cred, e->port);
+        unlock();
+        return found ? ok(task->cred.asid) : fail(EINVAL);
+    }
     case 430: {
         File *f = file_get((i32)a[0]);
         if (!f) return fail(EBADF);

@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <objc/message.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,6 +21,7 @@ extern int create_and_switch_to_per_session_launchd(const char *, int), load_lau
 extern void SLSSessionSetCurrentSessionProperties(CFDictionaryRef);
 extern void SLSSetAppearanceThemeLegacy(bool);
 extern int SLSMainConnectionID(void), SLSSetLoginwindowConnection(int), SLSSetLoginName(int, const char *), SLSGetEventPort(int, mach_port_t *);
+extern int SLSSetSpaceManagementMode(int, int);
 extern int SLSRegisterNotifyProc(void (*)(uint32_t, void *, size_t, void *), uint32_t, void *);
 extern int SLSRequestNotificationsForWindows(int, const uint32_t *, int);
 extern int SLSOrderWindow(int, uint32_t, int, uint32_t), SLSGetWindowOwner(int, uint32_t, int *), SLSGetConnectionPSN(int, ProcessSerialNumber *);
@@ -66,6 +68,10 @@ static void set(id object, const char *name, uintptr_t value) { ((void (*)(id, S
 static void log_in(char **v)
 {
     const char *user = v[3];
+    char *start[] = {"launchctl", "kickstart", "system/com.apple.WindowServer", nullptr};
+    pid_t child;
+    posix_spawn(&child, "/bin/launchctl", nullptr, nullptr, start, nullptr);
+    waitpid(child, nullptr, 0);
     uid_t uid = (uid_t)atoi(v[4]);
     auditinfo_addr_t a = {.ai_auid = uid, .ai_asid = AU_ASSIGN_ASID, .ai_flags = 0x6030};
     setaudit_addr(&a, sizeof a);
@@ -82,7 +88,7 @@ static void log_in(char **v)
     CFRelease(state);
     uint64_t click = 500000000;
     IOHIDSetParameter(NXOpenEventStatus(), CFSTR(kIOHIDClickTimeKey), &click, sizeof click);
-    pid_t child = fork();
+    child = fork();
     if (!child) {
         setgid(20), setuid(uid);
         execl(v[0], v[0], v[1], v[2], nullptr);
@@ -306,13 +312,14 @@ static void scan(void)
         int level = SLSWindowIteratorGetLevel(each, 0);
         uint32_t id = SLSWindowIteratorGetWindowID(each);
         CGRect b = SLSWindowIteratorGetBounds(each);
-        if (!pid || pid == getpid() || level < 0) continue;
+        bool bar = !pid && level == CGWindowLevelForKey(kCGMainMenuWindowLevelKey);
+        if ((!pid && !bar) || pid == getpid() || level < 0) continue;
         Window *old = find(id), *w = &next[n];
         *w = old ? *old : (Window){};
         if (old) old->seen = true;
         w->w.id = id, w->w.pid = (uint32_t)pid, w->w.level = level, w->w.parent = SLSWindowIteratorGetParentID(each);
         w->w.x = (int32_t)b.origin.x, w->w.y = (int32_t)b.origin.y, w->w.width = (int32_t)b.size.width, w->w.height = (int32_t)b.size.height;
-        w->w.flags = (w->w.flags & DESK_HIDDEN) | (!w->w.parent && !level && SLSWindowIteratorGetTags(each) & 1 ? DESK_MAIN : 0);
+        w->w.flags = (w->w.flags & DESK_HIDDEN) | (!w->w.parent && !level && SLSWindowIteratorGetTags(each) & 1 ? DESK_MAIN : bar ? DESK_BAR : 0);
         n++;
     }
     for (uint32_t i = 0; i < count; i++)
@@ -427,6 +434,7 @@ int main(int n, char **v)
     CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nullptr, CFMachPortCreateWithPort(nullptr, port, drain, nullptr, nullptr), 0), kCFRunLoopCommonModes);
     for (uint32_t i = 800; i < 830; i++) SLSRegisterNotifyProc(changed, i, nullptr);
     find_pointer();
+    SLSSetSpaceManagementMode(server, 1);
     scan();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         DeskOrder o;

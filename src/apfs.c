@@ -277,9 +277,9 @@ static View container(View v)
     die("no APFS container found");
 }
 
-void apfs_extract(const wchar_t *image, const wchar_t *out)
+void apfs_extract(View image, const wchar_t *out)
 {
-    View v = container(map_file(image));
+    View v = container(image);
     Fs *fs = calloc(1, sizeof *fs);
     const u8 *nx = v.data;
     fs->img = v.data;

@@ -29,17 +29,23 @@ void die(const char *fmt, ...)
     ExitProcess(1);
 }
 
+View map_handle(HANDLE f)
+{
+    LARGE_INTEGER size;
+    HANDLE m = GetFileSizeEx(f, &size) ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    void *p = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    if (!p) die("cannot map a file (%lu)", GetLastError());
+    CloseHandle(m);
+    return (View){p, (u64)size.QuadPart};
+}
+
 View map_file(const wchar_t *path)
 {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    LARGE_INTEGER size;
-    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size)) die("cannot open %ls (%lu)", path, GetLastError());
-    HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    void *p = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
-    if (!p) die("cannot map %ls (%lu)", path, GetLastError());
-    CloseHandle(m);
+    if (f == INVALID_HANDLE_VALUE) die("cannot open %ls (%lu)", path, GetLastError());
+    View v = map_handle(f);
     CloseHandle(f);
-    return (View){p, (u64)size.QuadPart};
+    return v;
 }
 
 HostRoot *host_root(const wchar_t *dir)
